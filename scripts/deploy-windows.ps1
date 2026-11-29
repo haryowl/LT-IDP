@@ -15,6 +15,7 @@ param(
   [string]$DataDir = (Join-Path $env:ProgramData "LT-IDP\data"),
   [int]$Port = 3001,
   [string]$RepoUrl = "https://github.com/haryowl/LT-IDP.git",
+  [string]$Branch = "",
   [string]$NodeExe = "",
   [ValidateSet("Startup", "Logon")]
   [string]$AutostartTrigger = "Startup",
@@ -110,8 +111,16 @@ if (Test-Path (Join-Path $InstallDir ".git")) {
   Push-Location $InstallDir
   try {
     git fetch origin
-    git checkout main
-    git pull origin main
+    # Stay on the current branch by default so feature checkouts (Test formula,
+    # Windows scripts) are not silently forced back to main.
+    if ($Branch) {
+      git checkout $Branch
+      git pull origin $Branch
+    } else {
+      $current = (git rev-parse --abbrev-ref HEAD).Trim()
+      Write-Host "  Staying on branch: $current"
+      git pull origin $current
+    }
   } finally {
     Pop-Location
   }
@@ -120,7 +129,11 @@ if (Test-Path (Join-Path $InstallDir ".git")) {
   if ($parent -and -not (Test-Path $parent)) {
     New-Item -ItemType Directory -Force -Path $parent | Out-Null
   }
-  git clone $RepoUrl $InstallDir
+  if ($Branch) {
+    git clone --branch $Branch $RepoUrl $InstallDir
+  } else {
+    git clone $RepoUrl $InstallDir
+  }
 }
 
 Set-Location $InstallDir

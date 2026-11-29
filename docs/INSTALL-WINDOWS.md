@@ -311,9 +311,29 @@ Stop-ScheduledTask -TaskName "LT-IDP Web"
 .\scripts\install-windows-autostart.ps1 -Uninstall
 ```
 
+#### After `git pull` / `npm run build:web` the site is down
+
+Building does not keep the old Node process alive. Restart the task:
+
+```powershell
+cd $HOME\LT-IDP
+npm.cmd run rebuild:native
+Stop-ScheduledTask -TaskName "LT-IDP Web" -ErrorAction SilentlyContinue
+Start-ScheduledTask -TaskName "LT-IDP Web"
+.\scripts\install-windows-autostart.ps1 -Diagnose
+```
+
+If you switched git branches, re-register auto-start so the launcher points at this checkout and the correct `node.exe`:
+
+```powershell
+# Administrator PowerShell
+.\scripts\install-windows-autostart.ps1 -Uninstall
+.\scripts\install-windows-autostart.ps1 -NodeExe "C:\nvm4w\nodejs\node.exe" -Trigger Startup -StartNow
+```
+
 #### Auto-start not working? Diagnose
 
-`Ready` only means the task is registered — it does **not** mean the server is running.
+`Ready` only means the task is registered - it does **not** mean the server is running.
 
 ```powershell
 cd $HOME\LT-IDP
