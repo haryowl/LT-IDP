@@ -34,7 +34,12 @@ import {
   Edit as EditIcon,
   Delete as DeleteIcon,
   Help as HelpIcon,
+  PlayArrow as PlayArrowIcon,
 } from '@mui/icons-material';
+import {
+  evaluateTransformExpression,
+  parseTransformSampleInput,
+} from '../utils/transformExpression';
 
 /** Value = stored `dataType`; label + description shown in the Data Type dropdown */
 const DATA_TYPE_OPTIONS: { value: string; label: string; description: string }[] = [
@@ -146,6 +151,11 @@ const ParameterMappings: React.FC = () => {
   
   const [showTransformHelp, setShowTransformHelp] = useState(false);
   const [showJsonPathHelp, setShowJsonPathHelp] = useState(false);
+  const [transformTestInput, setTransformTestInput] = useState('100');
+  const [transformTestLastPositive, setTransformTestLastPositive] = useState('');
+  const [transformTestResult, setTransformTestResult] = useState<
+    null | { ok: true; result: unknown } | { ok: false; error: string }
+  >(null);
   /** IDs must match `SYSTEM_TELEMETRY_SOURCE_IDS` in electron/services/transmissionTelemetry.ts */
   const systemSources = useMemo(
     () => [
@@ -433,6 +443,9 @@ const ParameterMappings: React.FC = () => {
         storeHistory: true,
       });
     }
+    setTransformTestInput('100');
+    setTransformTestLastPositive('');
+    setTransformTestResult(null);
     setOpen(true);
     setError('');
   };
@@ -440,6 +453,27 @@ const ParameterMappings: React.FC = () => {
   const handleClose = () => {
     setOpen(false);
     setEditing(null);
+    setTransformTestResult(null);
+  };
+
+  const handleTestTransform = () => {
+    const value = parseTransformSampleInput(transformTestInput);
+    const lastPositiveRaw = transformTestLastPositive.trim();
+    const lastPositive =
+      lastPositiveRaw === '' ? undefined : Number(lastPositiveRaw);
+    if (lastPositiveRaw !== '' && !Number.isFinite(lastPositive)) {
+      setTransformTestResult({
+        ok: false,
+        error: 'lastPositive must be a number (or leave blank).',
+      });
+      return;
+    }
+    setTransformTestResult(
+      evaluateTransformExpression(formData.transformExpression, {
+        value,
+        lastPositive,
+      })
+    );
   };
 
   const handleSubmit = async () => {
@@ -744,24 +778,104 @@ const ParameterMappings: React.FC = () => {
             />
             
             <Box>
-              <Box display="flex" alignItems="center" gap={1} mb={1}>
+              <Box display="flex" alignItems="flex-start" gap={1} mb={1}>
                 <TextField
                   label="Transform Expression (Custom Calculation/Formula)"
                   value={formData.transformExpression}
-                  onChange={(e) =>
-                    setFormData({ ...formData, transformExpression: e.target.value })
-                  }
+                  onChange={(e) => {
+                    setFormData({ ...formData, transformExpression: e.target.value });
+                    setTransformTestResult(null);
+                  }}
                   fullWidth
+                  multiline
+                  minRows={2}
+                  maxRows={12}
                   placeholder="e.g., value * 1.8 + 32"
-                  helperText="JavaScript expression to transform the value. Use 'value' for the input value."
+                  helperText="JavaScript expression to transform the value. Use 'value' for the input value. Click Test formula to compile/run with a sample input."
                 />
                 <IconButton
                   onClick={() => setShowTransformHelp(!showTransformHelp)}
                   size="small"
+                  sx={{ mt: 1 }}
                 >
                   <HelpIcon />
                 </IconButton>
               </Box>
+
+              <Box
+                display="flex"
+                flexWrap="wrap"
+                alignItems="flex-start"
+                gap={1}
+                mb={1}
+              >
+                <TextField
+                  label="Sample value"
+                  value={transformTestInput}
+                  onChange={(e) => {
+                    setTransformTestInput(e.target.value);
+                    setTransformTestResult(null);
+                  }}
+                  size="small"
+                  sx={{ minWidth: 140, flex: '1 1 120px' }}
+                  placeholder="e.g. 100 or -5"
+                  helperText="Input passed as value"
+                />
+                <TextField
+                  label="Sample lastPositive"
+                  value={transformTestLastPositive}
+                  onChange={(e) => {
+                    setTransformTestLastPositive(e.target.value);
+                    setTransformTestResult(null);
+                  }}
+                  size="small"
+                  sx={{ minWidth: 140, flex: '1 1 120px' }}
+                  placeholder="optional"
+                  helperText="Leave blank for undefined"
+                />
+                <Button
+                  variant="outlined"
+                  size="small"
+                  startIcon={<PlayArrowIcon />}
+                  onClick={handleTestTransform}
+                  disabled={!formData.transformExpression.trim()}
+                  sx={{ mt: 0.5 }}
+                >
+                  Test formula
+                </Button>
+              </Box>
+
+              {transformTestResult && (
+                <Alert
+                  severity={transformTestResult.ok ? 'success' : 'error'}
+                  sx={{ mb: 1 }}
+                  onClose={() => setTransformTestResult(null)}
+                >
+                  {transformTestResult.ok ? (
+                    <>
+                      <strong>OK - result:</strong>{' '}
+                      <code>
+                        {(() => {
+                          try {
+                            return JSON.stringify(transformTestResult.result);
+                          } catch {
+                            return String(transformTestResult.result);
+                          }
+                        })()}
+                      </code>
+                      <Typography variant="caption" display="block" sx={{ mt: 0.5 }}>
+                        Syntax and runtime check passed for this sample. Live mapping
+                        behavior may still differ if the formula uses process state
+                        (e.g. globalThis) accumulated over many ticks.
+                      </Typography>
+                    </>
+                  ) : (
+                    <>
+                      <strong>Formula error:</strong> {transformTestResult.error}
+                    </>
+                  )}
+                </Alert>
+              )}
               
               <Collapse in={showTransformHelp}>
                 <Alert severity="info" sx={{ mb: 2 }}>
