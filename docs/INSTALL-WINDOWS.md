@@ -311,6 +311,31 @@ Stop-ScheduledTask -TaskName "LT-IDP Web"
 .\scripts\install-windows-autostart.ps1 -Uninstall
 ```
 
+#### App stops by itself after some time
+
+Typical Windows causes:
+
+1. Task Scheduler **execution time limit** (stops long-running tasks).
+2. Node process **crashes once** and the old launcher did not restart it.
+3. PC goes to **Sleep / Hibernate**.
+
+Fix: pull the latest scripts and **re-register** auto-start (launcher now loops forever; task has no time limit):
+
+```powershell
+cd $HOME\LT-IDP
+Set-ExecutionPolicy -Scope Process Bypass
+git pull
+# Administrator PowerShell:
+.\scripts\install-windows-autostart.ps1 -Uninstall
+.\scripts\install-windows-autostart.ps1 -NodeExe "C:\nvm4w\nodejs\node.exe" -Trigger Startup -StartNow
+.\scripts\install-windows-autostart.ps1 -Diagnose
+Get-Content C:\ProgramData\LT-IDP\data\autostart.log -Tail 50
+```
+
+In **Windows Power Options**, set Sleep to **Never** on always-on PCs.
+
+If it still dies, use NSSM as a real Windows service (section 6 Option B).
+
 #### After `git pull` / `npm run build:web` the site is down
 
 Building does not keep the old Node process alive. Restart the task:
@@ -453,5 +478,6 @@ Adjust `-LocalPort` if you changed `PORT`. For desktop-only Electron use on the 
 | Cannot reach UI from another PC | Check Windows Firewall (section 7) and that the server binds / you use the correct host IP. |
 | `npm.ps1` / “running scripts is disabled” | `Set-ExecutionPolicy -Scope Process Bypass`, or use `npm.cmd`, or run from **cmd.exe**. See [section 1.2](#12--nodejs-22-lts). |
 | Task `LT-IDP Web` is **Ready** but site down | `Ready` ≠ running. Run `.\scripts\install-windows-autostart.ps1 -Diagnose` and check `C:\ProgramData\LT-IDP\data\autostart.log`. Reinstall with `-NodeExe "C:\nvm4w\nodejs\node.exe"` if using nvm4w. |
+| App runs for a while then stops | Common on Windows Task Scheduler. Reinstall the latest autostart script (restart loop + no execution time limit). Check `autostart.log` for `exited code`. Disable **Sleep/Hibernate** in Power Options. For strongest always-on, use NSSM (section 6 Option B). |
 
 For Ubuntu/Linux steps, see [INSTALL-LINUX.md](INSTALL-LINUX.md). For a combined zero-to-running guide, see [INSTALLATION.md](INSTALLATION.md).

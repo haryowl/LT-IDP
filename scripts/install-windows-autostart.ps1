@@ -2,6 +2,9 @@
 # Uses a generated .cmd launcher with an absolute path to node.exe so nvm4w / SYSTEM
 # PATH issues do not break auto-start.
 #
+# The launcher loops forever so a Node crash or Task Scheduler "completed" state
+# does not leave LT-IDP down until the next reboot.
+#
 # Run PowerShell as Administrator for -Trigger Startup (recommended for always-on PCs).
 #
 # Usage:
@@ -10,6 +13,7 @@
 #   .\scripts\install-windows-autostart.ps1 -InstallDir "C:\Users\sparing\LT-IDP" -Port 3001
 #   .\scripts\install-windows-autostart.ps1 -NodeExe "C:\nvm4w\nodejs\node.exe" -StartNow
 #   .\scripts\install-windows-autostart.ps1 -Uninstall
+#   .\scripts\install-windows-autostart.ps1 -Diagnose
 
 [CmdletBinding()]
 param(
@@ -20,6 +24,7 @@ param(
   [string]$Trigger = "Startup",
   [string]$TaskName = "LT-IDP Web",
   [string]$NodeExe = "",
+  [int]$RestartDelaySec = 5,
   [switch]$StartNow,
   [switch]$Uninstall,
   [switch]$Diagnose
@@ -55,6 +60,8 @@ function Show-TaskDiagnostics {
   Write-Host "  LastTaskResult: $($info.LastTaskResult) ($resultHint)"
   Write-Host "  NextRunTime:    $($info.NextRunTime)"
   Write-Host "  Principal:      $($task.Principal.UserId) ($($task.Principal.LogonType))"
+  Write-Host "  ExecTimeLimit:  $($task.Settings.ExecutionTimeLimit)"
+  Write-Host "  RestartCount:   $($task.Settings.RestartCount)"
   foreach ($a in $task.Actions) {
     Write-Host "  Action:         $($a.Execute) $($a.Arguments)"
     Write-Host "  WorkingDir:     $($a.WorkingDirectory)"
@@ -62,7 +69,7 @@ function Show-TaskDiagnostics {
   if (Test-Path $launcherLog) {
     Write-Host ""
     Write-Host "  Last lines of $launcherLog :"
-    Get-Content $launcherLog -Tail 30
+    Get-Content $launcherLog -Tail 40
   } else {
     Write-Host "  No log yet at $launcherLog (task may never have started the launcher)."
   }
@@ -151,7 +158,10 @@ Or use logon (no admin required for current user):
 New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
 New-Item -ItemType Directory -Force -Path $launcherDir | Out-Null
 
-# .cmd launcher: absolute paths, works under SYSTEM (no PowerShell execution policy / no user PATH)
+# .cmd launcher: absolute paths + infinite restart loop.
+# If node exits (crash, OOM, native module error), wait and start again.
+# ping is used for delay because timeout can be flaky under SYSTEM.
+$delayPings = [Math]::Max(2, $RestartDelaySec + 1)
 $cmdLines = @(
   "@echo off",
   "setlocal",
@@ -159,12 +169,14 @@ $cmdLines = @(
   "set PORT=$Port",
   "set NODE_ENV=production",
   "cd /d `"$InstallDir`"",
+  ":loop",
   "echo [%date% %time%] starting LT-IDP >> `"$launcherLog`"",
   "echo node=$resolvedNode >> `"$launcherLog`"",
   "echo install=$InstallDir >> `"$launcherLog`"",
   "`"$resolvedNode`" `"$serverJs`" >> `"$launcherLog`" 2>&1",
-  "echo [%date% %time%] exited code %ERRORLEVEL% >> `"$launcherLog`"",
-  "exit /b %ERRORLEVEL%"
+  "echo [%date% %time%] exited code %ERRORLEVEL%, restarting in ${RestartDelaySec}s >> `"$launcherLog`"",
+  "ping -n $delayPings 127.0.0.1 >nul",
+  "goto loop"
 )
 Set-Content -Path $launcherCmd -Value ($cmdLines -join "`r`n") -Encoding ASCII
 
@@ -182,14 +194,18 @@ if ($Trigger -eq "Startup") {
   $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest
 }
 
+# PT0S = no execution time limit (important: some Windows builds treat
+# [TimeSpan]::Zero inconsistently and fall back to a multi-day stop).
 $settings = New-ScheduledTaskSettingsSet `
   -AllowStartIfOnBatteries `
   -DontStopIfGoingOnBatteries `
+  -DontStopOnIdleEnd `
   -StartWhenAvailable `
-  -RestartCount 5 `
+  -RestartCount 999 `
   -RestartInterval (New-TimeSpan -Minutes 1) `
-  -ExecutionTimeLimit ([TimeSpan]::Zero) `
-  -MultipleInstances IgnoreNew
+  -ExecutionTimeLimit ([TimeSpan]::FromSeconds(0)) `
+  -MultipleInstances IgnoreNew `
+  -Priority 7
 
 # Remove previous registration if present
 $existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
@@ -204,14 +220,26 @@ Register-ScheduledTask `
   -Trigger $taskTrigger `
   -Principal $principal `
   -Settings $settings `
-  -Description "LT-IDP IoT SCADA web server (auto-start). InstallDir=$InstallDir PORT=$Port DATA_DIR=$DataDir Node=$resolvedNode" `
+  -Description "LT-IDP IoT SCADA web server (auto-start, restart loop). InstallDir=$InstallDir PORT=$Port DATA_DIR=$DataDir Node=$resolvedNode" `
   | Out-Null
+
+# Force no time limit via CIM (belt-and-suspenders for Windows 10/11 Task Scheduler)
+try {
+  $task = Get-ScheduledTask -TaskName $TaskName
+  $task.Settings.ExecutionTimeLimit = "PT0S"
+  $task.Settings.DisallowStartIfOnBatteries = $false
+  $task.Settings.StopIfGoingOnBatteries = $false
+  $task.Settings.IdleSettings.StopOnIdleEnd = $false
+  Set-ScheduledTask -InputObject $task | Out-Null
+} catch {
+  Write-Warning "Could not force ExecutionTimeLimit=PT0S via Set-ScheduledTask: $_"
+}
 
 Write-Host "=== LT-IDP auto-start installed ===" -ForegroundColor Green
 Write-Host "  Task name:   $TaskName"
 Write-Host "  Trigger:     $Trigger"
 Write-Host "  Node.exe:    $resolvedNode"
-Write-Host "  Launcher:    $launcherCmd"
+Write-Host "  Launcher:    $launcherCmd (restart loop)"
 Write-Host "  Install dir: $InstallDir"
 Write-Host "  Data dir:    $DataDir"
 Write-Host "  Log file:    $launcherLog"
@@ -223,6 +251,10 @@ Write-Host "    .\scripts\install-windows-autostart.ps1 -Diagnose"
 Write-Host "    Start-ScheduledTask -TaskName '$TaskName'"
 Write-Host "    Stop-ScheduledTask -TaskName '$TaskName'"
 Write-Host "    .\scripts\install-windows-autostart.ps1 -Uninstall"
+Write-Host ""
+Write-Host "  If the app still stops after hours, prefer NSSM as a Windows service:"
+Write-Host "    .\scripts\install-windows-service-nssm.ps1 -NssmPath `"...\nssm.exe`""
+Write-Host "  Also disable PC Sleep in Windows Power Options for always-on PCs."
 Write-Host ""
 
 if ($StartNow) {
