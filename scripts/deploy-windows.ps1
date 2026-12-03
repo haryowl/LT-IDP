@@ -74,12 +74,13 @@ function Invoke-Npm {
 # --- 1. Prerequisites ---
 Write-Host "[1/7] Checking prerequisites..."
 Assert-Command "git" "Install Git for Windows: https://git-scm.com/download/win"
-Assert-Command "node" "Install Node.js 22 LTS: https://nodejs.org/"
 
 $resolvedNode = Resolve-NodeExe -Preferred $NodeExe
 if (-not $resolvedNode) {
-  throw "node.exe not found. Install Node.js 18-22 LTS, or pass -NodeExe (e.g. C:\nvm4w\nodejs\node.exe)."
+  throw "node.exe not found. Install Node.js 18-22 LTS from https://nodejs.org/, or pass -NodeExe (e.g. C:\nvm4w\nodejs\node.exe)."
 }
+$nodeDir = Split-Path -Parent $resolvedNode
+$env:Path = "$nodeDir;$env:Path"
 
 $nodeMajor = [int]((& $resolvedNode -v).TrimStart("v").Split(".")[0])
 if ($nodeMajor -lt 18 -or $nodeMajor -ge 24) {
