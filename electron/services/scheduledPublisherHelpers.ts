@@ -10,6 +10,15 @@ export function isScheduledPublishingEnabled(publisher: Publisher | undefined | 
   );
 }
 
+/** How often a running publisher retries its pending offline queue / scheduled backlog. */
+export const QUEUE_DRAIN_INTERVAL_MS = 15_000;
+
+/** Per-publisher cap on pending offline rows; the oldest rows are dropped beyond this. */
+export const MAX_PENDING_QUEUE_ITEMS = 50_000;
+
+/** Pause between catch-up windows so a long outage does not flood the broker/endpoint. */
+export const SCHEDULED_CATCHUP_DELAY_MS = 250;
+
 /** Clear setTimeout (initial delay) and setInterval (recurring tick) from the same handle slot. */
 export function clearScheduledPublisherTimer(timer?: NodeJS.Timeout): void {
   if (timer === undefined) return;
@@ -115,6 +124,36 @@ export function computeScheduledPublishWindow(
   return { from, to, bucketTs: to };
 }
 
+/** Latest schedule boundary that is fully in the past (end of the newest complete window). */
+function latestCompleteBoundary(intervalMs: number, now: number): number {
+  return Math.floor(now / intervalMs) * intervalMs;
+}
+
+/**
+ * True when complete schedule windows are still unsent behind the cursor, e.g. after an outage
+ * where ticks were skipped or failed. Without a cursor there is nothing to catch up on.
+ */
+export function hasScheduledBacklog(
+  db: Pick<DatabaseService, 'getScheduledPublishCursor'>,
+  publisherId: string,
+  intervalMs: number,
+  now: number = Date.now()
+): boolean {
+  if (intervalMs <= 0) return false;
+  const cursor = db.getScheduledPublishCursor(publisherId);
+  if (cursor === undefined) return false;
+  return cursor + intervalMs <= latestCompleteBoundary(intervalMs, now);
+}
+
+/**
+ * A window older than the newest complete one is a catch-up window: it must be built from data
+ * recorded inside that window, not from the current live snapshot.
+ */
+export function isCatchUpWindow(window: { to: number }, intervalMs: number, now: number = Date.now()): boolean {
+  if (intervalMs <= 0) return false;
+  return window.to < latestCompleteBoundary(intervalMs, now);
+}
+
 /** Delay until the next epoch-aligned boundary (e.g. next 5-minute mark). */
 export function msUntilNextScheduledBoundary(intervalMs: number): number {
   const now = Date.now();
@@ -208,15 +247,19 @@ function buildWindowBatch(
  *
  * Window collection is isolated so a bad/slow history query cannot block the
  * realtime fallback used by mode "both".
+ *
+ * `windowOnly` (catch-up after an outage) builds every mode from data recorded inside the window,
+ * so old windows are never filled with the current live value.
  */
 export function collectScheduledPublishBatch(
   db: DatabaseService,
   publisher: Publisher,
   publisherId: string,
   window: { from: number; to: number; bucketTs: number },
-  effectiveMappingIds: string[]
+  effectiveMappingIds: string[],
+  options?: { windowOnly?: boolean }
 ): RealtimeData[] {
-  const mode = (publisher.mode || 'realtime').toLowerCase();
+  const mode = options?.windowOnly ? 'buffer' : (publisher.mode || 'realtime').toLowerCase();
   const { from, to, bucketTs } = window;
 
   if (mode === 'realtime') {

@@ -2272,6 +2272,24 @@ export class DatabaseService {
     }));
   }
 
+  /** Keep at most `maxItems` pending rows for a publisher, dropping the oldest. Returns rows deleted. */
+  trimPendingBufferItems(publisherId: string, maxItems: number): number {
+    const info = this.db
+      .prepare(
+        `
+        DELETE FROM buffer_queue
+        WHERE id IN (
+          SELECT id FROM buffer_queue
+          WHERE publisher_id = ? AND status = 'pending'
+          ORDER BY timestamp DESC
+          LIMIT -1 OFFSET ?
+        )
+      `
+      )
+      .run(publisherId, Math.max(0, Math.floor(maxItems)));
+    return info.changes as number;
+  }
+
   updateBufferItemStatus(id: string, status: 'pending' | 'failed' | 'sent', attempts: number): void {
     this.db.prepare('UPDATE buffer_queue SET status = ?, attempts = ?, last_attempt = ? WHERE id = ?').run(status, attempts, Date.now(), id);
   }

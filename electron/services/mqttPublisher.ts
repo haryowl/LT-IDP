@@ -6,11 +6,16 @@ import fs from 'fs';
 import { getLogger } from './logger';
 import { getTransmissionTelemetry, SYSTEM_TELEMETRY_SOURCE_IDS } from './transmissionTelemetry';
 import {
+  MAX_PENDING_QUEUE_ITEMS,
+  QUEUE_DRAIN_INTERVAL_MS,
+  SCHEDULED_CATCHUP_DELAY_MS,
   clearPublisherFlushTimer,
   clearScheduledPublisherTimer,
   collectScheduledPublishBatch,
   computeScheduledPublishWindow,
   getScheduledIntervalMs,
+  hasScheduledBacklog,
+  isCatchUpWindow,
   isScheduledPublishingEnabled,
   syncPublisherDeliveryTimers,
 } from './scheduledPublisherHelpers';
@@ -24,6 +29,8 @@ interface PublisherConnection {
   flushTimer?: NodeJS.Timeout;
   scheduledTimer?: NodeJS.Timeout;
   scheduledPublishInFlight?: boolean;
+  queueDrainTimer?: NodeJS.Timeout;
+  queueDrainInFlight?: boolean;
   reconnectTimer?: NodeJS.Timeout;
   reconnectAttempts: number;
   maxReconnectAttempts: number;
@@ -192,6 +199,8 @@ export class MqttPublisherService extends EventEmitter {
 
       this.connections.set(publisherId, connection);
 
+      connection.queueDrainTimer = setInterval(() => this.runQueueMaintenance(publisherId), QUEUE_DRAIN_INTERVAL_MS);
+
       // Setup event handlers
       client.on('connect', () => {
         log.info(`MQTT Publisher connected: ${publisher.name}`);
@@ -215,6 +224,7 @@ export class MqttPublisherService extends EventEmitter {
           this.processBufferQueue(publisherId);
         } else {
           log.info(`   ⏸️  [MQTT PUBLISHER] Skipping buffer processing on connect because scheduled publishing is enabled`);
+          this.triggerScheduledCatchUp(publisherId);
         }
 
         const cadence = syncPublisherDeliveryTimers(
@@ -359,6 +369,11 @@ export class MqttPublisherService extends EventEmitter {
       connection.flushTimer = undefined;
       clearScheduledPublisherTimer(connection.scheduledTimer);
       connection.scheduledTimer = undefined;
+    }
+
+    if (connection.queueDrainTimer) {
+      clearInterval(connection.queueDrainTimer);
+      connection.queueDrainTimer = undefined;
     }
 
     // Stop reconnect timer
@@ -512,16 +527,25 @@ export class MqttPublisherService extends EventEmitter {
         });
       } catch (error: any) {
         log.error(`   ❌ [MQTT PUBLISHER] "${publisher.name}" PUBLISH FAILED: ${error.message}`);
+        // Keep the reading so it is delivered once the broker is reachable again.
+        this.db.enqueueBuffer({
+          publisherId,
+          data,
+          timestamp: Date.now(),
+          attempts: 0,
+          status: 'pending',
+        });
         this.emit('log', {
           type: 'publisher',
           level: 'error',
-          message: `Failed to publish data: ${data.mappingName} = ${data.value} - ${error.message}`,
+          message: `Failed to publish data: ${data.mappingName} = ${data.value} - ${error.message} (queued for retry)`,
           publisherId,
           publisherName: publisher.name,
           timestamp: Date.now(),
           error: error.message,
         });
-        throw error;
+        // Already queued: skip the in-memory batch buffer so mode "both" does not send it twice.
+        return;
       }
       }
     }
@@ -708,26 +732,95 @@ export class MqttPublisherService extends EventEmitter {
       log.info(`   ⏸️  [MQTT PUBLISHER] Skipping processBufferQueue because scheduled publishing is enabled`);
       return;
     }
-    const pendingItems = this.db.getPendingBufferItems(publisherId, 1000);
-
-    for (const item of pendingItems) {
-      try {
-        const payload = this.formatPayload(publisher, item.data);
-        await this.sendMessage(connection, payload);
-        // Delete immediately — filtering the original pending snapshot never matched 'sent'
-        this.db.deleteBufferItem(item.id);
-      } catch (error) {
-        log.error(`Error sending buffered item ${item.id}:`, error);
-
-        // Update attempts
-        const newAttempts = item.attempts + 1;
-        if (newAttempts >= (publisher.retryAttempts || 3)) {
-          this.db.updateBufferItemStatus(item.id, 'failed', newAttempts);
-        } else {
-          this.db.updateBufferItemStatus(item.id, 'pending', newAttempts);
-        }
-      }
+    if (connection.queueDrainInFlight) {
+      return;
     }
+    connection.queueDrainInFlight = true;
+
+    try {
+      let sentTotal = 0;
+      // Drain the whole backlog, not just the first page, but only while the broker is reachable.
+      for (;;) {
+        if (!connection.client.connected) break;
+        const pendingItems = this.db.getPendingBufferItems(publisherId, 500);
+        if (pendingItems.length === 0) break;
+
+        let sentThisPass = 0;
+        for (const item of pendingItems) {
+          // A dropped link is not the item's fault: leave the rest pending without burning attempts.
+          if (!connection.client.connected) break;
+          try {
+            const payload = this.formatPayload(publisher, item.data);
+            await this.sendMessage(connection, payload);
+            // Delete immediately — filtering the original pending snapshot never matched 'sent'
+            this.db.deleteBufferItem(item.id);
+            sentThisPass++;
+          } catch (error) {
+            if (!connection.client.connected) break;
+            log.error(`Error sending buffered item ${item.id}:`, error);
+
+            const newAttempts = item.attempts + 1;
+            if (newAttempts >= (publisher.retryAttempts || 3)) {
+              this.db.updateBufferItemStatus(item.id, 'failed', newAttempts);
+            } else {
+              this.db.updateBufferItemStatus(item.id, 'pending', newAttempts);
+            }
+          }
+        }
+
+        sentTotal += sentThisPass;
+        if (sentThisPass === 0) break;
+      }
+
+      if (sentTotal > 0) {
+        log.info(`   📬 [MQTT PUBLISHER] "${publisher.name}" delivered ${sentTotal} queued item(s)`);
+        this.emit('log', {
+          type: 'publisher',
+          level: 'info',
+          message: `Delivered ${sentTotal} queued item(s) after reconnect`,
+          publisherId,
+          publisherName: publisher.name,
+          timestamp: Date.now(),
+          data: { itemCount: sentTotal, topic: publisher.mqttTopic },
+        });
+      }
+    } finally {
+      connection.queueDrainInFlight = false;
+    }
+  }
+
+  /** Periodic retry for offline-queued items and scheduled backlog; also bounds queue growth. */
+  private runQueueMaintenance(publisherId: string): void {
+    const connection = this.connections.get(publisherId);
+    if (!connection) return;
+
+    try {
+      const trimmed = this.db.trimPendingBufferItems(publisherId, MAX_PENDING_QUEUE_ITEMS);
+      if (trimmed > 0) {
+        log.warn(`   ⚠️  [MQTT PUBLISHER] "${connection.publisher.name}" dropped ${trimmed} oldest queued item(s) (cap ${MAX_PENDING_QUEUE_ITEMS})`);
+      }
+    } catch (err: any) {
+      log.warn(`Queue trim failed for publisher ${publisherId}: ${err?.message}`);
+    }
+
+    if (!connection.client.connected) return;
+
+    if (isScheduledPublishingEnabled(this.resolvePublisher(publisherId))) {
+      this.triggerScheduledCatchUp(publisherId);
+    } else {
+      void this.processBufferQueue(publisherId);
+    }
+  }
+
+  /** Send missed schedule windows after an outage without waiting for the next boundary. */
+  private triggerScheduledCatchUp(publisherId: string): void {
+    const connection = this.connections.get(publisherId);
+    if (!connection || !connection.client.connected || connection.scheduledPublishInFlight) return;
+    const publisher = connection.publisher;
+    const intervalMs = getScheduledIntervalMs(publisher.scheduledInterval, publisher.scheduledIntervalUnit);
+    if (!intervalMs || !hasScheduledBacklog(this.db, publisherId, intervalMs)) return;
+    log.info(`   ⏪ [MQTT PUBLISHER] "${publisher.name}" catching up missed scheduled windows`);
+    void this.performScheduledPublish(publisherId);
   }
 
   private syncDeliveryTimers(publisherId: string): void {
@@ -758,6 +851,7 @@ export class MqttPublisherService extends EventEmitter {
     }
 
     connection.scheduledPublishInFlight = true;
+    let cursorAdvanced = false;
 
     try {
       const mappingsList = this.db.getParameterMappings();
@@ -781,7 +875,8 @@ export class MqttPublisherService extends EventEmitter {
         publisher,
         publisherId,
         window,
-        effectiveMappingIds
+        effectiveMappingIds,
+        { windowOnly: isCatchUpWindow(window, intervalMs) }
       );
       batch = this.enrichScheduledBatchWithLiveSystem(batch, mappingsList, effectiveMappingIds, bucketTs);
 
@@ -790,6 +885,7 @@ export class MqttPublisherService extends EventEmitter {
           `   ⚠️  [MQTT PUBLISHER] "${publisher.name}" no data for scheduled tick (${new Date(from).toISOString()} – ${new Date(to).toISOString()})`
         );
         this.db.setScheduledPublishCursor(publisherId, to);
+        cursorAdvanced = true;
         return;
       }
 
@@ -855,6 +951,7 @@ export class MqttPublisherService extends EventEmitter {
         }
       }
       this.db.setScheduledPublishCursor(publisherId, to);
+      cursorAdvanced = true;
 
       this.emit('log', {
         type: 'publisher',
@@ -885,6 +982,13 @@ export class MqttPublisherService extends EventEmitter {
       });
     } finally {
       connection.scheduledPublishInFlight = false;
+      if (cursorAdvanced) {
+        const intervalMs = getScheduledIntervalMs(publisher.scheduledInterval, publisher.scheduledIntervalUnit);
+        if (intervalMs && hasScheduledBacklog(this.db, publisherId, intervalMs)) {
+          // More missed windows remain: send the next one shortly instead of waiting a full interval.
+          setTimeout(() => this.triggerScheduledCatchUp(publisherId), SCHEDULED_CATCHUP_DELAY_MS);
+        }
+      }
     }
   }
 
