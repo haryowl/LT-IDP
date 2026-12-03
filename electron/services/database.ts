@@ -269,23 +269,6 @@ export class DatabaseService {
       }
     }
 
-    // Add JSON format columns to publishers table
-    try {
-      this.db.exec(`ALTER TABLE publishers ADD COLUMN json_format TEXT DEFAULT 'simple'`);
-    } catch (error: any) {
-      if (!error.message?.includes('duplicate column name')) {
-        console.warn('Database migration warning:', error.message);
-      }
-    }
-
-    try {
-      this.db.exec(`ALTER TABLE publishers ADD COLUMN custom_json_template TEXT`);
-    } catch (error: any) {
-      if (!error.message?.includes('duplicate column name')) {
-        console.warn('Database migration warning:', error.message);
-      }
-    }
-
     // System configuration table for global settings like Client ID
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS system_config (
@@ -463,6 +446,23 @@ export class DatabaseService {
         updated_at INTEGER NOT NULL
       )
     `);
+
+    // Must run after CREATE TABLE: on a fresh database ALTER before CREATE fails and the columns are never added.
+    try {
+      this.db.exec(`ALTER TABLE publishers ADD COLUMN json_format TEXT DEFAULT 'simple'`);
+    } catch (error: any) {
+      if (!error.message?.includes('duplicate column name')) {
+        console.warn('Database migration warning:', error.message);
+      }
+    }
+
+    try {
+      this.db.exec(`ALTER TABLE publishers ADD COLUMN custom_json_template TEXT`);
+    } catch (error: any) {
+      if (!error.message?.includes('duplicate column name')) {
+        console.warn('Database migration warning:', error.message);
+      }
+    }
 
     try {
       this.db.exec(`ALTER TABLE publishers ADD COLUMN auto_start INTEGER NOT NULL DEFAULT 0`);
@@ -2270,6 +2270,24 @@ export class DatabaseService {
       lastAttempt: row.last_attempt,
       status: row.status,
     }));
+  }
+
+  /** Keep at most `maxItems` pending rows for a publisher, dropping the oldest. Returns rows deleted. */
+  trimPendingBufferItems(publisherId: string, maxItems: number): number {
+    const info = this.db
+      .prepare(
+        `
+        DELETE FROM buffer_queue
+        WHERE id IN (
+          SELECT id FROM buffer_queue
+          WHERE publisher_id = ? AND status = 'pending'
+          ORDER BY timestamp DESC
+          LIMIT -1 OFFSET ?
+        )
+      `
+      )
+      .run(publisherId, Math.max(0, Math.floor(maxItems)));
+    return info.changes as number;
   }
 
   updateBufferItemStatus(id: string, status: 'pending' | 'failed' | 'sent', attempts: number): void {
