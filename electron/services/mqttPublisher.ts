@@ -15,8 +15,8 @@ import {
   computeScheduledPublishWindow,
   getScheduledIntervalMs,
   hasScheduledBacklog,
-  isCatchUpWindow,
   isScheduledPublishingEnabled,
+  shouldUseWindowOnlyForScheduled,
   syncPublisherDeliveryTimers,
 } from './scheduledPublisherHelpers';
 
@@ -870,19 +870,24 @@ export class MqttPublisherService extends EventEmitter {
       if (!window) return;
       const { from, to, bucketTs } = window;
 
+      // Catch-up (including the newest missed boundary) must use recorded window data, not live snapshot.
+      const windowOnly = shouldUseWindowOnlyForScheduled(this.db, publisherId, window, intervalMs);
       let batch = collectScheduledPublishBatch(
         this.db,
         publisher,
         publisherId,
         window,
         effectiveMappingIds,
-        { windowOnly: isCatchUpWindow(window, intervalMs) }
+        { windowOnly }
       );
-      batch = this.enrichScheduledBatchWithLiveSystem(batch, mappingsList, effectiveMappingIds, bucketTs);
+      // Live system fields (timestamp / SPARING response) only on on-time ticks — not when replaying a missed window.
+      if (!windowOnly) {
+        batch = this.enrichScheduledBatchWithLiveSystem(batch, mappingsList, effectiveMappingIds, bucketTs);
+      }
 
       if (batch.length === 0) {
         log.info(
-          `   ⚠️  [MQTT PUBLISHER] "${publisher.name}" no data for scheduled tick (${new Date(from).toISOString()} – ${new Date(to).toISOString()})`
+          `   ⚠️  [MQTT PUBLISHER] "${publisher.name}" no data for scheduled tick (${new Date(from).toISOString()} – ${new Date(to).toISOString()})${windowOnly ? ' [catch-up]' : ''}`
         );
         this.db.setScheduledPublishCursor(publisherId, to);
         cursorAdvanced = true;
@@ -890,16 +895,22 @@ export class MqttPublisherService extends EventEmitter {
       }
 
       log.info(
-        `   📊 [MQTT PUBLISHER] "${publisher.name}" scheduled batch: ${batch.length} row(s), mode=${publisher.mode}`
+        `   📊 [MQTT PUBLISHER] "${publisher.name}" scheduled batch: ${batch.length} row(s), mode=${publisher.mode}${windowOnly ? ', catch-up/window-only' : ''}`
       );
 
       // Scheduled ticks always publish the full mapping set for this interval.
       // Simple format previously sent only the last row, which looked like an empty/incomplete payload.
       let payload: string;
       if (publisher.jsonFormat === 'custom' && publisher.customJsonTemplate) {
-        payload = this.formatPayload(publisher, batch[batch.length - 1], batch, publisherId);
+        // Omit publisherId on catch-up so the live mapping cache cannot overwrite historical window values.
+        payload = this.formatPayload(
+          publisher,
+          batch[batch.length - 1],
+          batch,
+          windowOnly ? undefined : publisherId
+        );
       } else if (batch.length === 1) {
-        payload = this.formatPayload(publisher, batch[0], batch, publisherId);
+        payload = this.formatPayload(publisher, batch[0], batch, windowOnly ? undefined : publisherId);
       } else {
         const clientId = this.db.getClientId();
         payload = JSON.stringify({

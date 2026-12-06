@@ -14,8 +14,8 @@ import {
   computeScheduledPublishWindow,
   getScheduledIntervalMs,
   hasScheduledBacklog,
-  isCatchUpWindow,
   isScheduledPublishingEnabled,
+  shouldUseWindowOnlyForScheduled,
   syncPublisherDeliveryTimers,
 } from './scheduledPublisherHelpers';
 
@@ -668,13 +668,15 @@ export class HttpClientService extends EventEmitter {
       const window = computeScheduledPublishWindow(this.db, publisherId, intervalMs);
       if (!window) return;
       const { from, to, bucketTs } = window;
+      // Catch-up (including the newest missed boundary) must use recorded window data, not live snapshot.
+      const windowOnly = shouldUseWindowOnlyForScheduled(this.db, publisherId, window, intervalMs);
       const batch = collectScheduledPublishBatch(
         this.db,
         publisher,
         publisherId,
         window,
         effectiveMappingIds,
-        { windowOnly: isCatchUpWindow(window, intervalMs) }
+        { windowOnly }
       );
 
       if (batch.length === 0) {

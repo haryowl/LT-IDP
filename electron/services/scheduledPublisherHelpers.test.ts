@@ -3,6 +3,7 @@ import {
   collectScheduledPublishBatch,
   hasScheduledBacklog,
   isCatchUpWindow,
+  shouldUseWindowOnlyForScheduled,
 } from './scheduledPublisherHelpers';
 import type { Publisher } from '../types';
 
@@ -32,28 +33,46 @@ function makePublisher(mode: Publisher['mode']): Publisher {
 describe('collectScheduledPublishBatch', () => {
   const window = { from: 1_000, to: 2_000, bucketTs: 2_000 };
 
-  it('realtime uses global latest snapshot', () => {
+  it('realtime prefers values recorded in the schedule window over the live snapshot', () => {
     const db = {
       getLatestHistoricalDataForMappings: vi.fn(() =>
         new Map([
-          [
-            'm1',
-            { id: 'h1', mappingId: 'm1', timestamp: 1500, value: 42, quality: 'good' },
-          ],
+          ['m1', { id: 'h-live', mappingId: 'm1', timestamp: 9000, value: 99, quality: 'good' }],
         ])
       ),
       getParameterMappings: vi.fn(() => [
         { id: 'm1', mappedName: 'Temp', parameterId: 'p1', unit: 'C' },
       ]),
-      getLatestHistoricalDataInRange: vi.fn(),
-      getPendingBufferItemsInWindow: vi.fn(),
+      getLatestHistoricalDataInRange: vi.fn(
+        () => new Map([['m1', { id: 'h-win', mappingId: 'm1', timestamp: 1500, value: 42, quality: 'good' }]])
+      ),
+      getPendingBufferItemsInWindow: vi.fn(() => []),
     } as any;
 
     const batch = collectScheduledPublishBatch(db, makePublisher('realtime'), 'pub-1', window, ['m1']);
     expect(batch).toHaveLength(1);
     expect(batch[0].value).toBe(42);
     expect(batch[0].timestamp).toBe(2000);
-    expect(db.getLatestHistoricalDataInRange).not.toHaveBeenCalled();
+    expect(db.getLatestHistoricalDataForMappings).not.toHaveBeenCalled();
+  });
+
+  it('realtime falls back to the live snapshot when the window is empty (on-time only)', () => {
+    const db = {
+      getLatestHistoricalDataForMappings: vi.fn(() =>
+        new Map([
+          ['m1', { id: 'h1', mappingId: 'm1', timestamp: 9000, value: 42, quality: 'good' }],
+        ])
+      ),
+      getParameterMappings: vi.fn(() => [
+        { id: 'm1', mappedName: 'Temp', parameterId: 'p1', unit: 'C' },
+      ]),
+      getLatestHistoricalDataInRange: vi.fn(() => new Map()),
+      getPendingBufferItemsInWindow: vi.fn(() => []),
+    } as any;
+
+    const batch = collectScheduledPublishBatch(db, makePublisher('realtime'), 'pub-1', window, ['m1']);
+    expect(batch).toHaveLength(1);
+    expect(batch[0].value).toBe(42);
   });
 
   it('both falls back to snapshot when window is empty', () => {
@@ -163,15 +182,31 @@ describe('scheduled catch-up helpers', () => {
     expect(hasScheduledBacklog(dbWithCursor(boundary - 6 * interval), 'p', interval, boundary + 1000)).toBe(true);
   });
 
-  it('treats only windows older than the newest complete one as catch-up', () => {
+  it('treats the newest complete window as catch-up once we are past its end', () => {
     const now = boundary + 1000;
-    expect(isCatchUpWindow({ to: boundary }, interval, now)).toBe(false);
+    // Previously this returned false and the last missed hour was filled with live/realtime data.
+    expect(isCatchUpWindow({ to: boundary }, interval, now)).toBe(true);
     expect(isCatchUpWindow({ to: boundary - interval }, interval, now)).toBe(true);
   });
 
-  it('windowOnly builds realtime mode from the window instead of the live snapshot', () => {
+  it('does not treat an on-time boundary tick as catch-up', () => {
+    expect(isCatchUpWindow({ to: boundary }, interval, boundary)).toBe(false);
+  });
+
+  it('forces window-only for the newest missed boundary while backlog remains', () => {
+    const now = boundary + 1000;
+    const db = dbWithCursor(boundary - interval);
+    // Publishing [boundary-interval, boundary) while still behind — must not use live snapshot.
+    expect(
+      shouldUseWindowOnlyForScheduled(db, 'p', { to: boundary }, interval, now)
+    ).toBe(true);
+  });
+
+  it('windowOnly builds realtime mode from the window and never falls back to live', () => {
     const db = {
-      getLatestHistoricalDataForMappings: vi.fn(),
+      getLatestHistoricalDataForMappings: vi.fn(() =>
+        new Map([['m1', { id: 'h-live', mappingId: 'm1', timestamp: 9000, value: 99, quality: 'good' }]])
+      ),
       getParameterMappings: vi.fn(() => [{ id: 'm1', mappedName: 'Temp', parameterId: 'p1', unit: 'C' }]),
       getLatestHistoricalDataInRange: vi.fn(
         () => new Map([['m1', { id: 'h', mappingId: 'm1', timestamp: 1500, value: 5, quality: 'good' }]])
@@ -188,6 +223,27 @@ describe('scheduled catch-up helpers', () => {
     );
     expect(batch).toHaveLength(1);
     expect(batch[0].value).toBe(5);
+    expect(db.getLatestHistoricalDataForMappings).not.toHaveBeenCalled();
+  });
+
+  it('windowOnly returns empty for realtime when the missed window had no samples (no live fill)', () => {
+    const db = {
+      getLatestHistoricalDataForMappings: vi.fn(() =>
+        new Map([['m1', { id: 'h-live', mappingId: 'm1', timestamp: 9000, value: 99, quality: 'good' }]])
+      ),
+      getParameterMappings: vi.fn(() => [{ id: 'm1', mappedName: 'Temp', parameterId: 'p1', unit: 'C' }]),
+      getLatestHistoricalDataInRange: vi.fn(() => new Map()),
+      getPendingBufferItemsInWindow: vi.fn(() => []),
+    } as any;
+    const batch = collectScheduledPublishBatch(
+      db,
+      makePublisher('realtime'),
+      'pub-1',
+      { from: 1_000, to: 2_000, bucketTs: 2_000 },
+      ['m1'],
+      { windowOnly: true }
+    );
+    expect(batch).toHaveLength(0);
     expect(db.getLatestHistoricalDataForMappings).not.toHaveBeenCalled();
   });
 });

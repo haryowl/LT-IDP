@@ -132,6 +132,9 @@ function latestCompleteBoundary(intervalMs: number, now: number): number {
 /**
  * True when complete schedule windows are still unsent behind the cursor, e.g. after an outage
  * where ticks were skipped or failed. Without a cursor there is nothing to catch up on.
+ *
+ * Includes the newest complete boundary: when the cursor is still one interval behind at/after
+ * that boundary, that window is owed and must be built from recorded data (not a live snapshot).
  */
 export function hasScheduledBacklog(
   db: Pick<DatabaseService, 'getScheduledPublishCursor'>,
@@ -146,12 +149,31 @@ export function hasScheduledBacklog(
 }
 
 /**
- * A window older than the newest complete one is a catch-up window: it must be built from data
- * recorded inside that window, not from the current live snapshot.
+ * A completed window being published late (after its end) must use data recorded inside that
+ * window. This includes the newest complete boundary during catch-up — previously only older
+ * windows were flagged, so the last missed hour was filled with the live/realtime snapshot.
  */
 export function isCatchUpWindow(window: { to: number }, intervalMs: number, now: number = Date.now()): boolean {
   if (intervalMs <= 0) return false;
-  return window.to < latestCompleteBoundary(intervalMs, now);
+  const latestComplete = latestCompleteBoundary(intervalMs, now);
+  // Window has fully closed, and we are past its end (on-time ticks at the exact boundary stay false).
+  return window.to <= latestComplete && now > window.to;
+}
+
+/**
+ * Whether this scheduled tick must not fall back to a live global snapshot.
+ * True for any catch-up/late window, including the newest complete one while backlog remains.
+ */
+export function shouldUseWindowOnlyForScheduled(
+  db: Pick<DatabaseService, 'getScheduledPublishCursor'>,
+  publisherId: string,
+  window: { to: number },
+  intervalMs: number,
+  now: number = Date.now()
+): boolean {
+  return (
+    isCatchUpWindow(window, intervalMs, now) || hasScheduledBacklog(db, publisherId, intervalMs, now)
+  );
 }
 
 /** Delay until the next epoch-aligned boundary (e.g. next 5-minute mark). */
@@ -241,15 +263,16 @@ function buildWindowBatch(
 
 /**
  * One batch per scheduled tick, according to publisher mode:
- * - realtime: latest historical value per mapping (global)
- * - buffer: latest value per mapping inside the schedule window
- * - both: window latest-per-mapping if any, otherwise global snapshot
+ * - realtime: latest value per mapping inside the schedule window; global snapshot only if
+ *   the window is empty and this is not a catch-up (so outages still republish pending interval data)
+ * - buffer: latest value per mapping inside the schedule window (no snapshot fallback)
+ * - both: window latest-per-mapping if any, otherwise global snapshot (unless windowOnly)
  *
  * Window collection is isolated so a bad/slow history query cannot block the
- * realtime fallback used by mode "both".
+ * snapshot fallback used by mode "both" / on-time "realtime".
  *
  * `windowOnly` (catch-up after an outage) builds every mode from data recorded inside the window,
- * so old windows are never filled with the current live value.
+ * so missed intervals are never filled with the current live value.
  */
 export function collectScheduledPublishBatch(
   db: DatabaseService,
@@ -259,12 +282,9 @@ export function collectScheduledPublishBatch(
   effectiveMappingIds: string[],
   options?: { windowOnly?: boolean }
 ): RealtimeData[] {
-  const mode = options?.windowOnly ? 'buffer' : (publisher.mode || 'realtime').toLowerCase();
+  const mode = (publisher.mode || 'realtime').toLowerCase();
   const { from, to, bucketTs } = window;
-
-  if (mode === 'realtime') {
-    return buildSnapshotBatch(db, effectiveMappingIds, bucketTs);
-  }
+  const windowOnly = !!options?.windowOnly;
 
   let windowBatch: RealtimeData[] = [];
   try {
@@ -273,11 +293,16 @@ export function collectScheduledPublishBatch(
     windowBatch = [];
   }
 
+  // Catch-up / late windows: never substitute live values for a missed interval.
+  if (windowOnly) {
+    return windowBatch;
+  }
+
   if (mode === 'buffer') {
     return windowBatch;
   }
 
-  // both (default for unknown modes): prefer window values, else live snapshot
+  // realtime and both: prefer what was recorded in this interval (covers reconnect inside one window).
   if (windowBatch.length > 0) return windowBatch;
   return buildSnapshotBatch(db, effectiveMappingIds, bucketTs);
 }
