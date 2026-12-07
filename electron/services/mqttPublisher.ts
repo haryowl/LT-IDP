@@ -866,12 +866,18 @@ export class MqttPublisherService extends EventEmitter {
       );
       const intervalMs = getScheduledIntervalMs(publisher.scheduledInterval, publisher.scheduledIntervalUnit);
       if (!intervalMs) return;
+      // Only completed owed windows — never the open current interval (that was "not pending" live data).
       const window = computeScheduledPublishWindow(this.db, publisherId, intervalMs);
-      if (!window) return;
+      if (!window) {
+        log.info(
+          `   ⏸️  [MQTT PUBLISHER] "${publisher.name}" scheduled tick skipped - no completed owed window yet`
+        );
+        return;
+      }
       const { from, to, bucketTs } = window;
 
-      // Catch-up (including the newest missed boundary) must use recorded window data, not live snapshot.
-      const windowOnly = shouldUseWindowOnlyForScheduled(this.db, publisherId, window, intervalMs);
+      // Delayed/catch-up windows: recorded data only. On-time boundary ticks may fall back if empty.
+      const windowOnly = shouldUseWindowOnlyForScheduled(window, intervalMs);
       let batch = collectScheduledPublishBatch(
         this.db,
         publisher,
@@ -880,7 +886,7 @@ export class MqttPublisherService extends EventEmitter {
         effectiveMappingIds,
         { windowOnly }
       );
-      // Live system fields (timestamp / SPARING response) only on on-time ticks — not when replaying a missed window.
+      // Live system fields only on on-time ticks — not when replaying a missed window.
       if (!windowOnly) {
         batch = this.enrichScheduledBatchWithLiveSystem(batch, mappingsList, effectiveMappingIds, bucketTs);
       }
@@ -900,17 +906,12 @@ export class MqttPublisherService extends EventEmitter {
 
       // Scheduled ticks always publish the full mapping set for this interval.
       // Simple format previously sent only the last row, which looked like an empty/incomplete payload.
+      // Never merge the live mapping cache into scheduled payloads (that mixed "now" into pending windows).
       let payload: string;
       if (publisher.jsonFormat === 'custom' && publisher.customJsonTemplate) {
-        // Omit publisherId on catch-up so the live mapping cache cannot overwrite historical window values.
-        payload = this.formatPayload(
-          publisher,
-          batch[batch.length - 1],
-          batch,
-          windowOnly ? undefined : publisherId
-        );
+        payload = this.formatPayload(publisher, batch[batch.length - 1], batch, undefined);
       } else if (batch.length === 1) {
-        payload = this.formatPayload(publisher, batch[0], batch, windowOnly ? undefined : publisherId);
+        payload = this.formatPayload(publisher, batch[0], batch, undefined);
       } else {
         const clientId = this.db.getClientId();
         payload = JSON.stringify({

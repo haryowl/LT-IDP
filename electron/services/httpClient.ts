@@ -215,6 +215,8 @@ export class HttpClientService extends EventEmitter {
 
       if (!isScheduledPublishingEnabled(publisher)) {
         this.processBufferQueue(publisherId);
+      } else {
+        this.triggerScheduledCatchUp(publisherId);
       }
 
       const cadence = syncPublisherDeliveryTimers(connection, publisher, {
@@ -665,11 +667,16 @@ export class HttpClientService extends EventEmitter {
       const intervalMs = getScheduledIntervalMs(publisher.scheduledInterval, publisher.scheduledIntervalUnit);
       if (!intervalMs) return;
 
+      // Only completed owed windows — never the open current interval (that was "not pending" live data).
       const window = computeScheduledPublishWindow(this.db, publisherId, intervalMs);
-      if (!window) return;
+      if (!window) {
+        console.log(
+          `   ⏸️  [HTTP PUBLISHER] "${publisher.name}" scheduled tick skipped - no completed owed window yet`
+        );
+        return;
+      }
       const { from, to, bucketTs } = window;
-      // Catch-up (including the newest missed boundary) must use recorded window data, not live snapshot.
-      const windowOnly = shouldUseWindowOnlyForScheduled(this.db, publisherId, window, intervalMs);
+      const windowOnly = shouldUseWindowOnlyForScheduled(window, intervalMs);
       const batch = collectScheduledPublishBatch(
         this.db,
         publisher,
