@@ -46,16 +46,29 @@ describe('whatsappNotificationService helpers', () => {
     expect(text).toContain('2h 0m 0s');
   });
 
-  it('buildSparingAnomalyMessage includes full response', () => {
+  it('buildSparingAnomalyMessage includes Client ID and full response', () => {
     const text = buildSparingAnomalyMessage({
       clientId: 'C1',
       sendType: 'hourly',
       status: 'failed',
       response: '{"status":false,"desc":"Token tidak valid"}',
     });
-    expect(text).toContain('SPARING / KLHK Alert');
+    expect(text).toContain('SPARING / KLHK Alert — Client ID: C1');
+    expect(text).toContain('Client ID: C1');
     expect(text).toContain('Token tidak valid');
-    expect(text).toContain('C1');
+  });
+
+  it('buildSparingAnomalyMessage keeps Client ID when the response is truncated', () => {
+    const text = buildSparingAnomalyMessage({
+      clientId: 'KEEP-ME',
+      sendType: 'hourly',
+      status: 'failed',
+      response: 'X'.repeat(5000),
+      maxLen: 200,
+    });
+    expect(text).toContain('Client ID: KEEP-ME');
+    expect(text.length).toBeLessThanOrEqual(200);
+    expect(text.endsWith('...')).toBe(true);
   });
 });
 

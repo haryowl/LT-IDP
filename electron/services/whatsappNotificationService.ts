@@ -78,21 +78,27 @@ export function buildSparingAnomalyMessage(opts: {
   status: string;
   response: string;
   hourTimestamp?: number | null;
+  maxLen?: number;
 }): string {
   const client = opts.clientId?.trim() || '(not set)';
-  const lines = [
-    'LT-IDP SPARING / KLHK Alert',
+  const header = [
+    `LT-IDP SPARING / KLHK Alert — Client ID: ${client}`,
     `Client ID: ${client}`,
     `Send type: ${opts.sendType}`,
     `Result: ${opts.status}`,
   ];
   if (opts.hourTimestamp) {
-    lines.push(`Slot: ${new Date(opts.hourTimestamp).toLocaleString()}`);
+    header.push(`Slot: ${new Date(opts.hourTimestamp).toLocaleString()}`);
   }
-  lines.push(`Time: ${new Date().toLocaleString()}`);
-  lines.push('Full response:');
-  lines.push(String(opts.response || '(empty)'));
-  return lines.join('\n');
+  header.push(`Time: ${new Date().toLocaleString()}`);
+  header.push('Full response:');
+  const headerText = header.join('\n') + '\n';
+  const body = String(opts.response || '(empty)');
+  const maxLen = opts.maxLen ?? MAX_MESSAGE_LEN;
+  // Keep Client ID / header intact; only trim the KLHK response body if needed.
+  const bodyBudget = Math.max(32, maxLen - headerText.length);
+  const bodyText = body.length > bodyBudget ? `${body.slice(0, bodyBudget - 3)}...` : body;
+  return headerText + bodyText;
 }
 
 /** Exported for tests — DNS lookup with timeout. */
