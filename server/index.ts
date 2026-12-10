@@ -1345,6 +1345,7 @@ server.on('upgrade', (req, socket, head) => {
   whatsappNotificationService = new WhatsAppNotificationService(dbService);
   sparingService.setSendLoggedCallback((info) => {
     void emailNotificationService.onSparingSendLogged(info);
+    void whatsappNotificationService.notifySparingResponse(info);
   });
   setInterval(() => {
     try {
@@ -1360,10 +1361,18 @@ server.on('upgrade', (req, socket, head) => {
       logger.error('WhatsApp disk health tick:', errMsg(e));
     }
   }, 15 * 60 * 1000);
+  setInterval(() => {
+    try {
+      whatsappNotificationService.tickConnectivity();
+    } catch (e: any) {
+      logger.error('WhatsApp connectivity tick:', errMsg(e));
+    }
+  }, 30 * 1000);
   // Run once shortly after boot
   setTimeout(() => {
     try {
       whatsappNotificationService.tickDiskHealth();
+      whatsappNotificationService.tickConnectivity();
     } catch {
       /* ignore */
     }

@@ -1,9 +1,21 @@
+import dns from 'dns/promises';
 import type { DatabaseService } from './database';
 import type { AdvancedRuleEvent, ThresholdPublishRule, ThresholdTriggerContext } from '../types';
 import { getLogger } from './logger';
+import { isSparingNormalQuietResponse } from './sparingResponsePolicy';
 
 const DEFAULT_BASE = 'https://jogja.wablas.com';
 const MAX_MESSAGE_LEN = 1024;
+
+/** Persist last known healthy heartbeat so PC-off / app-stop gaps can be detected on boot. */
+const HEARTBEAT_CONFIG_KEY = 'wa:lastHeartbeatAt';
+/** Persisted outage start while internet is down (survives brief process restarts). */
+const OUTAGE_CONFIG_KEY = 'wa:outageStartedAt';
+
+/** Ignore flaps shorter than this before sending a recovery WhatsApp. */
+export const CONNECTIVITY_MIN_OUTAGE_MS = 60_000;
+/** On boot, a heartbeat older than this is treated as an outage (PC off / app stopped). */
+export const CONNECTIVITY_BOOT_GAP_MS = 3 * 60_000;
 
 export function normalizePhone(raw: string): string {
   let p = String(raw || '').trim().replace(/[\s\-]/g, '');
@@ -30,10 +42,90 @@ function parsePhones(csv: string): string[] {
   );
 }
 
+export function formatDuration(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const hours = Math.floor(totalSec / 3600);
+  const minutes = Math.floor((totalSec % 3600) / 60);
+  const seconds = totalSec % 60;
+  const parts: string[] = [];
+  if (hours) parts.push(`${hours}h`);
+  if (minutes || hours) parts.push(`${minutes}m`);
+  parts.push(`${seconds}s`);
+  return parts.join(' ');
+}
+
+export function buildConnectivityRecoveryMessage(opts: {
+  clientId: string;
+  outageStartedAt: number;
+  recoveredAt: number;
+}): string {
+  const client = opts.clientId?.trim() || '(not set)';
+  const from = new Date(opts.outageStartedAt).toLocaleString();
+  const to = new Date(opts.recoveredAt).toLocaleString();
+  const duration = formatDuration(opts.recoveredAt - opts.outageStartedAt);
+  return [
+    'LT-IDP Connectivity Recovery',
+    `Client ID: ${client}`,
+    `Down from: ${from}`,
+    `Up again: ${to}`,
+    `Outage: ${duration}`,
+  ].join('\n');
+}
+
+export function buildSparingAnomalyMessage(opts: {
+  clientId: string;
+  sendType: string;
+  status: string;
+  response: string;
+  hourTimestamp?: number | null;
+}): string {
+  const client = opts.clientId?.trim() || '(not set)';
+  const lines = [
+    'LT-IDP SPARING / KLHK Alert',
+    `Client ID: ${client}`,
+    `Send type: ${opts.sendType}`,
+    `Result: ${opts.status}`,
+  ];
+  if (opts.hourTimestamp) {
+    lines.push(`Slot: ${new Date(opts.hourTimestamp).toLocaleString()}`);
+  }
+  lines.push(`Time: ${new Date().toLocaleString()}`);
+  lines.push('Full response:');
+  lines.push(String(opts.response || '(empty)'));
+  return lines.join('\n');
+}
+
+/** Exported for tests — DNS lookup with timeout. */
+export async function probeInternetDns(
+  hostname = 'one.one.one.one',
+  timeoutMs = 5000
+): Promise<boolean> {
+  try {
+    await Promise.race([
+      dns.lookup(hostname),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('dns probe timeout')), timeoutMs)
+      ),
+    ]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export class WhatsAppNotificationService {
   private diskTickRunning = false;
+  private connectivityTickRunning = false;
+  private bootGapChecked = false;
+  /** Optional probe override for tests. */
+  private internetProbe: () => Promise<boolean> = () => probeInternetDns();
 
   constructor(private db: DatabaseService) {}
+
+  /** Test hook to inject a fake connectivity probe. */
+  setInternetProbeForTests(probe: () => Promise<boolean>): void {
+    this.internetProbe = probe;
+  }
 
   getSettingsForApi(): Record<string, unknown> {
     const s = this.db.getWhatsAppNotificationSettings();
@@ -47,11 +139,15 @@ export class WhatsAppNotificationService {
       notifyThresholdAlerts: s.notifyThresholdAlerts,
       notifyAdvancedAlerts: s.notifyAdvancedAlerts,
       notifyDiskLow: s.notifyDiskLow,
+      notifyConnectivityRecovery: s.notifyConnectivityRecovery,
+      notifySparingResponse: s.notifySparingResponse,
       diskFreePercentThreshold: s.diskFreePercentThreshold,
       cooldownMinutes: s.cooldownMinutes,
       lastThresholdSentAt: s.lastThresholdSentAt,
       lastAdvancedSentAt: s.lastAdvancedSentAt,
       lastDiskAlertAt: s.lastDiskAlertAt,
+      lastConnectivitySentAt: s.lastConnectivitySentAt,
+      lastSparingResponseSentAt: s.lastSparingResponseSentAt,
       updatedAt: s.updatedAt,
     };
   }
@@ -65,6 +161,8 @@ export class WhatsAppNotificationService {
     notifyThresholdAlerts?: boolean;
     notifyAdvancedAlerts?: boolean;
     notifyDiskLow?: boolean;
+    notifyConnectivityRecovery?: boolean;
+    notifySparingResponse?: boolean;
     diskFreePercentThreshold?: number;
     cooldownMinutes?: number;
   }): void {
@@ -189,6 +287,41 @@ export class WhatsAppNotificationService {
     }
   }
 
+  /**
+   * Notify when SPARING/KLHK returns something other than normal success or
+   * the duplicate/already-sent acceptance message.
+   */
+  async notifySparingResponse(info: {
+    sendType: string;
+    hourTimestamp?: number | null;
+    status: 'success' | 'failed' | string;
+    response: string;
+  }): Promise<void> {
+    try {
+      const s = this.db.getWhatsAppNotificationSettings();
+      if (!s.enabled || !s.notifySparingResponse) return;
+      // Quiet: normal KLHK success or duplicate/already-sent acceptance text.
+      if (info.status === 'success' && (!info.response || isSparingNormalQuietResponse(info.response))) {
+        return;
+      }
+      if (isSparingNormalQuietResponse(info.response)) return;
+      if (this.inCooldown(s.lastSparingResponseSentAt, s.cooldownMinutes)) return;
+
+      const text = buildSparingAnomalyMessage({
+        clientId: this.db.getClientId(),
+        sendType: info.sendType,
+        status: info.status,
+        response: info.response,
+        hourTimestamp: info.hourTimestamp,
+      });
+      await this.sendMessage(text);
+      this.db.setWhatsAppLastSent('sparing', Date.now());
+      getLogger().warn('[whatsapp] SPARING anomaly alert sent');
+    } catch (e: any) {
+      getLogger().error('WhatsApp SPARING response notify failed:', e?.message || e);
+    }
+  }
+
   tickDiskHealth(): void {
     if (this.diskTickRunning) return;
     this.diskTickRunning = true;
@@ -197,6 +330,95 @@ export class WhatsAppNotificationService {
       .finally(() => {
         this.diskTickRunning = false;
       });
+  }
+
+  /** Periodic internet/reachability check; sends recovery WhatsApp when back online after an outage. */
+  tickConnectivity(): void {
+    if (this.connectivityTickRunning) return;
+    this.connectivityTickRunning = true;
+    void this.runConnectivityCheck()
+      .catch((e: any) => getLogger().error('WhatsApp connectivity check failed:', e?.message || e))
+      .finally(() => {
+        this.connectivityTickRunning = false;
+      });
+  }
+
+  private readConfigTs(key: string): number | null {
+    const raw = this.db.getSystemConfig(key);
+    if (raw == null || raw === '') return null;
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  }
+
+  private writeConfigTs(key: string, value: number | null): void {
+    if (value == null) {
+      this.db.setSystemConfig(key, '');
+      return;
+    }
+    this.db.setSystemConfig(key, String(value));
+  }
+
+  private applyBootGapOutage(now: number): void {
+    if (this.bootGapChecked) return;
+    this.bootGapChecked = true;
+    const lastHb = this.readConfigTs(HEARTBEAT_CONFIG_KEY);
+    if (lastHb == null) return;
+    if (now - lastHb < CONNECTIVITY_BOOT_GAP_MS) return;
+    const existing = this.readConfigTs(OUTAGE_CONFIG_KEY);
+    if (existing == null) {
+      this.writeConfigTs(OUTAGE_CONFIG_KEY, lastHb);
+      getLogger().info(
+        `[whatsapp] Detected downtime since last heartbeat ${new Date(lastHb).toISOString()}`
+      );
+    }
+  }
+
+  private async runConnectivityCheck(): Promise<void> {
+    const now = Date.now();
+    this.applyBootGapOutage(now);
+
+    const s = this.db.getWhatsAppNotificationSettings();
+    const online = await this.internetProbe();
+
+    if (online) {
+      this.writeConfigTs(HEARTBEAT_CONFIG_KEY, now);
+    }
+
+    if (!s.enabled || !s.notifyConnectivityRecovery) {
+      // Still keep heartbeat when online so PC-off detection works after the feature is enabled.
+      return;
+    }
+
+    if (!online) {
+      if (this.readConfigTs(OUTAGE_CONFIG_KEY) == null) {
+        // Prefer last healthy heartbeat as the start of loss when available.
+        const lastHb = this.readConfigTs(HEARTBEAT_CONFIG_KEY);
+        this.writeConfigTs(OUTAGE_CONFIG_KEY, lastHb && lastHb < now ? lastHb : now);
+      }
+      return;
+    }
+
+    const outageStartedAt = this.readConfigTs(OUTAGE_CONFIG_KEY);
+    if (outageStartedAt == null) return;
+
+    const duration = now - outageStartedAt;
+    this.writeConfigTs(OUTAGE_CONFIG_KEY, null);
+
+    if (duration < CONNECTIVITY_MIN_OUTAGE_MS) {
+      return;
+    }
+
+    // Recovery alerts are infrequent; still respect cooldown to avoid spam on flap storms.
+    if (this.inCooldown(s.lastConnectivitySentAt, s.cooldownMinutes)) return;
+
+    const text = buildConnectivityRecoveryMessage({
+      clientId: this.db.getClientId(),
+      outageStartedAt,
+      recoveredAt: now,
+    });
+    await this.sendMessage(text);
+    this.db.setWhatsAppLastSent('connectivity', now);
+    getLogger().warn(`[whatsapp] Connectivity recovery alert sent (outage ${formatDuration(duration)})`);
   }
 
   private async runDiskHealthCheck(): Promise<void> {
