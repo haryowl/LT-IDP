@@ -74,6 +74,16 @@ npm run build:web
 pm2 restart lt-idp
 ```
 
+If the build fails with `Unexpected character` / binary garbage inside `node_modules/lodash` (or similar), the install is corrupted. Clean and rebuild:
+
+```bash
+cd /opt/lt-idp
+rm -rf node_modules
+npm install --include=dev --no-audit --no-fund
+npm run build:web
+pm2 restart lt-idp
+```
+
 ---
 
 ## Manual install

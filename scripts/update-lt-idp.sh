@@ -84,13 +84,33 @@ if ! git pull --ff-only origin "$BRANCH"; then
 fi
 log "Now at: $(git rev-parse --short HEAD) ($(git rev-parse --abbrev-ref HEAD))"
 
+npm_install() {
+  # PM2 / systemd often set NODE_ENV=production; that would skip vite/typescript.
+  # Force full install (also reinforced by project .npmrc production=false).
+  npm install --no-audit --no-fund --include=dev
+}
+
+build_web() {
+  npm run build:web
+}
+
 # PM2 / systemd often set NODE_ENV=production; that would skip vite/typescript.
-# Force full install (also reinforced by project .npmrc production=false).
 log "[3/5] npm install (including build tools)..."
-npm install --no-audit --no-fund --include=dev
+npm_install
 
 log "[4/5] Building web app (frontend + server)..."
-npm run build:web
+if ! build_web; then
+  log "ERROR: build:web failed."
+  log "        Often caused by a corrupted node_modules (e.g. lodash Unexpected character)."
+  log "        Retrying with a clean install..."
+  rm -rf node_modules
+  npm_install
+  if ! build_web; then
+    log "ERROR: build:web still failed after clean install. NOT restarting the service."
+    log "        Inspect the log above, then fix manually and re-run this script."
+    exit 1
+  fi
+fi
 
 if [[ "$SKIP_NATIVE" != "1" ]]; then
   log "[4b/5] Rebuilding native modules (best effort)..."
