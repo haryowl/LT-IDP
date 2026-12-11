@@ -58,8 +58,16 @@ export class DatabaseService {
     this.dbPath = dbPath;
     this.exportDir = exportDir ?? path.join(path.dirname(dbPath), 'exports');
     this.db = new Database(dbPath);
+    this.applyConnectionPragmas();
+  }
+
+  /** Shared pragmas for every new better-sqlite3 connection. */
+  private applyConnectionPragmas(): void {
     this.db.pragma('journal_mode = WAL');
     this.db.pragma('foreign_keys = OFF'); // Disable foreign keys to avoid migration issues
+    // Wait up to 30s on lock instead of failing immediately when another
+    // LT-IDP process (or a long retention prune) briefly holds the DB.
+    this.db.pragma('busy_timeout = 30000');
   }
 
   // Expose database for direct queries (used by SparingService)
@@ -95,8 +103,7 @@ export class DatabaseService {
       }
       // Create new database
       this.db = new Database(this.dbPath);
-      this.db.pragma('journal_mode = WAL');
-      this.db.pragma('foreign_keys = OFF');
+      this.applyConnectionPragmas();
       console.log('✅ Created new database');
     } catch (error: any) {
       console.error('❌ Error recreating database:', error);

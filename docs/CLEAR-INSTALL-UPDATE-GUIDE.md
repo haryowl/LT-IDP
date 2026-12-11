@@ -319,11 +319,33 @@ Browser: grouped sidebar + **System updates** menu should be present.
 |---------|-----|
 | `vite: not found` during update | `npm install --include=dev` then `npm run build:web` (fixed on latest `main`) |
 | Build fails with `Unexpected character` / garbage in `lodash` under `node_modules` | Corrupted `node_modules`. Clean reinstall (Linux example below) |
+| `Fatal server startup error: database is locked` / curl hangs on :3001 | Two Node processes share `scada.db` (PM2 + leftover foreground `node`). Kill extras, then start only PM2 (see below) |
 | Windows update UI: empty log | Run `.\scripts\update-lt-idp.ps1` once from PowerShell (see §3 Option A) |
 | `Access denied` on Scheduled Task | Open **Administrator** PowerShell, then Stop/Start the task |
 | `git pull` blocked (dirty files) | `git checkout -- ecosystem.config.cjs package-lock.json` then pull again |
 | Site down after build | Restart the service (table above), then Ctrl+Shift+R |
 | Wrong Node version | Switch to Node 18/20/22; avoid 24+ |
+
+### `database is locked` (Linux)
+
+```bash
+cd /opt/lt-idp
+pm2 stop lt-idp
+# kill leftover foreground / duplicate servers
+pkill -f 'dist-server/server/index.js' || true
+sleep 2
+# who still holds the DB?
+sudo fuser -v /home/*/lt-idp-data/scada.db 2>/dev/null || true
+lsof /home/mig/lt-idp-data/scada.db 2>/dev/null || true
+
+pm2 flush lt-idp
+pm2 start lt-idp --update-env
+sleep 3
+ss -lntp | grep 3001
+curl -m 5 -I http://127.0.0.1:3001
+```
+
+Only **one** LT-IDP server may use the data dir at a time. Do not leave a foreground `node dist-server/server/index.js` running while PM2 is also started.
 
 ### Corrupted `node_modules` (Linux)
 
