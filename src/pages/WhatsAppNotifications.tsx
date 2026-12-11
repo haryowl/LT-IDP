@@ -24,11 +24,15 @@ interface Settings {
   notifyThresholdAlerts: boolean;
   notifyAdvancedAlerts: boolean;
   notifyDiskLow: boolean;
+  notifyConnectivityRecovery: boolean;
+  notifySparingResponse: boolean;
   diskFreePercentThreshold: number;
   cooldownMinutes: number;
   lastThresholdSentAt?: number | null;
   lastAdvancedSentAt?: number | null;
   lastDiskAlertAt?: number | null;
+  lastConnectivitySentAt?: number | null;
+  lastSparingResponseSentAt?: number | null;
 }
 
 const WhatsAppNotifications: React.FC = () => {
@@ -104,8 +108,10 @@ const WhatsAppNotifications: React.FC = () => {
         WhatsApp notifications
       </Typography>
       <Typography variant="body2" color="text.secondary" paragraph>
-        Send alerts via Wablas (API v2). Covers Threshold Rules, Advanced Rules (alert action), and low disk space.
-        Keep your Wablas device connected in the dashboard.
+        Send alerts via Wablas (API v2). Covers Threshold Rules, Advanced Rules (alert action), low disk space,
+        connectivity recovery (internet / PC back online), and unexpected SPARING / KLHK responses.
+        Keep your Wablas device connected in the dashboard. While the PC or internet is down the app cannot send
+        WhatsApp; a recovery message is sent when it is up again.
       </Typography>
 
       {error && (
@@ -207,6 +213,24 @@ const WhatsAppNotifications: React.FC = () => {
           }
           label="System health: low disk free space"
         />
+        <FormControlLabel
+          control={
+            <Switch
+              checked={form.notifyConnectivityRecovery !== false}
+              onChange={(e) => setForm((f) => ({ ...f, notifyConnectivityRecovery: e.target.checked }))}
+            />
+          }
+          label="Connectivity recovery (internet / system / PC back online) — Client ID + outage period"
+        />
+        <FormControlLabel
+          control={
+            <Switch
+              checked={form.notifySparingResponse !== false}
+              onChange={(e) => setForm((f) => ({ ...f, notifySparingResponse: e.target.checked }))}
+            />
+          }
+          label='SPARING / KLHK unexpected response (not normal success or "duplikasi / sudah terkirim")'
+        />
         <Grid container spacing={2} sx={{ mt: 1 }}>
           <Grid item xs={12} sm={4}>
             <TextField
@@ -251,6 +275,16 @@ const WhatsAppNotifications: React.FC = () => {
           {form.lastDiskAlertAt != null && (
             <Typography variant="caption" display="block" color="text.secondary">
               Last disk WhatsApp: {new Date(form.lastDiskAlertAt).toLocaleString()}
+            </Typography>
+          )}
+          {form.lastConnectivitySentAt != null && (
+            <Typography variant="caption" display="block" color="text.secondary">
+              Last connectivity recovery WhatsApp: {new Date(form.lastConnectivitySentAt).toLocaleString()}
+            </Typography>
+          )}
+          {form.lastSparingResponseSentAt != null && (
+            <Typography variant="caption" display="block" color="text.secondary">
+              Last SPARING response WhatsApp: {new Date(form.lastSparingResponseSentAt).toLocaleString()}
             </Typography>
           )}
         </Box>

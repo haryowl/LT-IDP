@@ -2,6 +2,11 @@
 # LT-IDP Linux deployment script (Ubuntu/Debian)
 # Deploys the web application on a fresh Linux server.
 # Usage: curl -sSL <url> | bash   OR   ./deploy-linux.sh
+#
+# Branch handling:
+#   - Existing install: stays on the branch that is currently checked out and pulls it.
+#   - Fresh install: clones the default branch (main).
+#   - BRANCH=<name> ./deploy-linux.sh   switches/clones that branch explicitly.
 
 set -e
 
@@ -9,6 +14,7 @@ INSTALL_DIR="${INSTALL_DIR:-/opt/lt-idp}"
 DATA_DIR="${DATA_DIR:-$HOME/lt-idp-data}"
 PORT="${PORT:-3001}"
 REPO_URL="https://github.com/haryowl/LT-IDP.git"
+BRANCH="${BRANCH:-}"
 
 echo "=== LT-IDP Deployment ==="
 echo "  Install dir: $INSTALL_DIR"
@@ -55,11 +61,30 @@ echo "[2/7] Cloning repository..."
 if [ -d "$INSTALL_DIR/.git" ]; then
   cd "$INSTALL_DIR"
   git fetch origin
-  git reset --hard origin/main
-  git pull origin main || true
+  # ecosystem.config.cjs is regenerated below; restore it so it never blocks the pull.
+  git checkout -- ecosystem.config.cjs 2>/dev/null || true
+  if [ -n "$BRANCH" ]; then
+    TARGET_BRANCH="$BRANCH"
+    git checkout "$TARGET_BRANCH"
+  else
+    TARGET_BRANCH="$(git rev-parse --abbrev-ref HEAD)"
+    if [ "$TARGET_BRANCH" = "HEAD" ]; then
+      echo "  Detached HEAD; switching to main"
+      TARGET_BRANCH="main"
+      git checkout "$TARGET_BRANCH"
+    fi
+  fi
+  echo "  Staying on branch: $TARGET_BRANCH"
+  if ! git pull --ff-only origin "$TARGET_BRANCH"; then
+    echo "  WARNING: could not fast-forward '$TARGET_BRANCH' (local commits or changes?). Continuing with the current code."
+  fi
 else
   sudo mkdir -p "$(dirname "$INSTALL_DIR")"
-  sudo git clone "$REPO_URL" "$INSTALL_DIR"
+  if [ -n "$BRANCH" ]; then
+    sudo git clone --branch "$BRANCH" "$REPO_URL" "$INSTALL_DIR"
+  else
+    sudo git clone "$REPO_URL" "$INSTALL_DIR"
+  fi
   sudo chown -R "$USER:$USER" "$INSTALL_DIR"
   cd "$INSTALL_DIR"
 fi

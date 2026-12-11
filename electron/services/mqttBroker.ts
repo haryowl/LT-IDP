@@ -60,41 +60,47 @@ export class MqttBrokerService extends EventEmitter {
       const mosquittoDir = path.dirname(mosquittoPath);
       console.log(`Checking Mosquitto installation in: ${mosquittoDir}`);
       
-      const checkDlls = (dllNames: string[]): string[] => {
-        const missing: string[] = [];
-        for (const dll of dllNames) {
-          const dllPath = path.join(mosquittoDir, dll);
-          if (!fs.existsSync(dllPath)) {
-            missing.push(dll);
-          } else {
-            console.log(`✓ Found DLL: ${dll}`);
-          }
-        }
-        return missing;
-      };
-      
-      // Check for OpenSSL DLLs (store in outer scope for error messages)
-      const oldOpenSsl = checkDlls(['libeay32.dll', 'ssleay32.dll']);
+      const isWindows = process.platform === 'win32';
+      let oldOpenSsl: string[] = [];
       let newOpenSsl: string[] = [];
-      try {
-        const files = fs.readdirSync(mosquittoDir);
-        newOpenSsl = files.filter((f: string) => 
-          (f.startsWith('libcrypto-') && f.endsWith('.dll')) || 
-          (f.startsWith('libssl-') && f.endsWith('.dll'))
-        );
-        if (newOpenSsl.length > 0) {
-          console.log(`✓ Found OpenSSL DLLs: ${newOpenSsl.join(', ')}`);
+
+      // OpenSSL .dll checks are Windows-only; on Linux Mosquitto uses system libssl.
+      if (isWindows) {
+        const checkDlls = (dllNames: string[]): string[] => {
+          const missing: string[] = [];
+          for (const dll of dllNames) {
+            const dllPath = path.join(mosquittoDir, dll);
+            if (!fs.existsSync(dllPath)) {
+              missing.push(dll);
+            } else {
+              console.log(`✓ Found DLL: ${dll}`);
+            }
+          }
+          return missing;
+        };
+
+        oldOpenSsl = checkDlls(['libeay32.dll', 'ssleay32.dll']);
+        try {
+          const files = fs.readdirSync(mosquittoDir);
+          newOpenSsl = files.filter(
+            (f: string) =>
+              (f.startsWith('libcrypto-') && f.endsWith('.dll')) ||
+              (f.startsWith('libssl-') && f.endsWith('.dll'))
+          );
+          if (newOpenSsl.length > 0) {
+            console.log(`✓ Found OpenSSL DLLs: ${newOpenSsl.join(', ')}`);
+          }
+        } catch (dirError: any) {
+          console.warn('Could not read Mosquitto directory:', dirError.message);
         }
-      } catch (dirError: any) {
-        console.warn('Could not read Mosquitto directory:', dirError.message);
+
+        if (oldOpenSsl.length > 0 && newOpenSsl.length === 0) {
+          console.warn(`⚠️ Missing OpenSSL 1.0.x DLLs: ${oldOpenSsl.join(', ')}`);
+        } else if (newOpenSsl.length === 0 && oldOpenSsl.length === 0) {
+          console.warn(`⚠️ No OpenSSL DLLs found in Mosquitto directory`);
+        }
       }
-      
-      if (oldOpenSsl.length > 0 && newOpenSsl.length === 0) {
-        console.warn(`⚠️ Missing OpenSSL 1.0.x DLLs: ${oldOpenSsl.join(', ')}`);
-      } else if (newOpenSsl.length === 0 && oldOpenSsl.length === 0) {
-        console.warn(`⚠️ No OpenSSL DLLs found in Mosquitto directory`);
-      }
-      
+
       // Store for error messages
       const dllCheckResult = { oldOpenSsl, newOpenSsl, mosquittoDir };
 
@@ -115,17 +121,20 @@ export class MqttBrokerService extends EventEmitter {
       // Capture all output before spawning
       // On Windows, try using cmd.exe to run in a proper Windows environment
       // This helps with DLL loading issues
-      const isWindows = process.platform === 'win32';
-      const env = {
+      const env: NodeJS.ProcessEnv = {
         ...process.env,
         // Ensure PATH includes Mosquitto's directory FIRST so DLLs are found
         PATH: `${mosquittoDir}${path.delimiter}${process.env.PATH || ''}`,
-        // Set SystemRoot for Windows DLL loading
-        SystemRoot: process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows',
       };
+      if (isWindows) {
+        // Set SystemRoot for Windows DLL loading
+        env.SystemRoot = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows';
+      }
       
       console.log(`Environment PATH: ${env.PATH?.substring(0, 200)}...`);
-      console.log(`SystemRoot: ${env.SystemRoot}`);
+      if (isWindows) {
+        console.log(`SystemRoot: ${env.SystemRoot}`);
+      }
       
       // On Windows, try using shell: true to ensure proper DLL loading
       // This uses cmd.exe internally which provides the Windows environment

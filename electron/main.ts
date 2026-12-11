@@ -104,6 +104,7 @@ async function initializeServices() {
   whatsappNotificationService = new WhatsAppNotificationService(dbService);
   sparingService.setSendLoggedCallback((info) => {
     void emailNotificationService.onSparingSendLogged(info);
+    void whatsappNotificationService.notifySparingResponse(info);
   });
   thresholdPublishService = new ThresholdPublishService(dbService, httpClientService, () => [
     ...modbusService.getConnectionStatus(),
@@ -156,9 +157,17 @@ async function initializeServices() {
       logger.error('WhatsApp disk health tick failed:', e?.message);
     }
   }, 15 * 60 * 1000);
+  setInterval(() => {
+    try {
+      whatsappNotificationService.tickConnectivity();
+    } catch (e: any) {
+      logger.error('WhatsApp connectivity tick failed:', e?.message);
+    }
+  }, 30 * 1000);
   setTimeout(() => {
     try {
       whatsappNotificationService.tickDiskHealth();
+      whatsappNotificationService.tickConnectivity();
     } catch {
       /* ignore */
     }

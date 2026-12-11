@@ -269,23 +269,6 @@ export class DatabaseService {
       }
     }
 
-    // Add JSON format columns to publishers table
-    try {
-      this.db.exec(`ALTER TABLE publishers ADD COLUMN json_format TEXT DEFAULT 'simple'`);
-    } catch (error: any) {
-      if (!error.message?.includes('duplicate column name')) {
-        console.warn('Database migration warning:', error.message);
-      }
-    }
-
-    try {
-      this.db.exec(`ALTER TABLE publishers ADD COLUMN custom_json_template TEXT`);
-    } catch (error: any) {
-      if (!error.message?.includes('duplicate column name')) {
-        console.warn('Database migration warning:', error.message);
-      }
-    }
-
     // System configuration table for global settings like Client ID
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS system_config (
@@ -463,6 +446,23 @@ export class DatabaseService {
         updated_at INTEGER NOT NULL
       )
     `);
+
+    // Must run after CREATE TABLE: on a fresh database ALTER before CREATE fails and the columns are never added.
+    try {
+      this.db.exec(`ALTER TABLE publishers ADD COLUMN json_format TEXT DEFAULT 'simple'`);
+    } catch (error: any) {
+      if (!error.message?.includes('duplicate column name')) {
+        console.warn('Database migration warning:', error.message);
+      }
+    }
+
+    try {
+      this.db.exec(`ALTER TABLE publishers ADD COLUMN custom_json_template TEXT`);
+    } catch (error: any) {
+      if (!error.message?.includes('duplicate column name')) {
+        console.warn('Database migration warning:', error.message);
+      }
+    }
 
     try {
       this.db.exec(`ALTER TABLE publishers ADD COLUMN auto_start INTEGER NOT NULL DEFAULT 0`);
@@ -825,11 +825,15 @@ export class DatabaseService {
         notify_threshold_alerts INTEGER DEFAULT 1,
         notify_advanced_alerts INTEGER DEFAULT 1,
         notify_disk_low INTEGER DEFAULT 1,
+        notify_connectivity_recovery INTEGER DEFAULT 1,
+        notify_sparing_response INTEGER DEFAULT 1,
         disk_free_percent_threshold REAL DEFAULT 10,
         cooldown_minutes INTEGER DEFAULT 30,
         last_threshold_sent_at INTEGER,
         last_advanced_sent_at INTEGER,
         last_disk_alert_at INTEGER,
+        last_connectivity_sent_at INTEGER,
+        last_sparing_response_sent_at INTEGER,
         updated_at INTEGER NOT NULL DEFAULT 0
       )
     `);
@@ -844,6 +848,22 @@ export class DatabaseService {
       }
     } catch (e: any) {
       console.warn('whatsapp_notification_settings seed:', e?.message);
+    }
+
+    const waAlters = [
+      `ALTER TABLE whatsapp_notification_settings ADD COLUMN notify_connectivity_recovery INTEGER DEFAULT 1`,
+      `ALTER TABLE whatsapp_notification_settings ADD COLUMN notify_sparing_response INTEGER DEFAULT 1`,
+      `ALTER TABLE whatsapp_notification_settings ADD COLUMN last_connectivity_sent_at INTEGER`,
+      `ALTER TABLE whatsapp_notification_settings ADD COLUMN last_sparing_response_sent_at INTEGER`,
+    ];
+    for (const sql of waAlters) {
+      try {
+        this.db.exec(sql);
+      } catch (error: any) {
+        if (!error.message?.includes('duplicate column name')) {
+          console.warn('Database migration warning:', error.message);
+        }
+      }
     }
   }
 
@@ -2272,6 +2292,24 @@ export class DatabaseService {
     }));
   }
 
+  /** Keep at most `maxItems` pending rows for a publisher, dropping the oldest. Returns rows deleted. */
+  trimPendingBufferItems(publisherId: string, maxItems: number): number {
+    const info = this.db
+      .prepare(
+        `
+        DELETE FROM buffer_queue
+        WHERE id IN (
+          SELECT id FROM buffer_queue
+          WHERE publisher_id = ? AND status = 'pending'
+          ORDER BY timestamp DESC
+          LIMIT -1 OFFSET ?
+        )
+      `
+      )
+      .run(publisherId, Math.max(0, Math.floor(maxItems)));
+    return info.changes as number;
+  }
+
   updateBufferItemStatus(id: string, status: 'pending' | 'failed' | 'sent', attempts: number): void {
     this.db.prepare('UPDATE buffer_queue SET status = ?, attempts = ?, last_attempt = ? WHERE id = ?').run(status, attempts, Date.now(), id);
   }
@@ -2729,11 +2767,15 @@ export class DatabaseService {
     notifyThresholdAlerts: boolean;
     notifyAdvancedAlerts: boolean;
     notifyDiskLow: boolean;
+    notifyConnectivityRecovery: boolean;
+    notifySparingResponse: boolean;
     diskFreePercentThreshold: number;
     cooldownMinutes: number;
     lastThresholdSentAt: number | null;
     lastAdvancedSentAt: number | null;
     lastDiskAlertAt: number | null;
+    lastConnectivitySentAt: number | null;
+    lastSparingResponseSentAt: number | null;
     updatedAt: number;
   } {
     const row = this.db.prepare('SELECT * FROM whatsapp_notification_settings WHERE id = ?').get('default') as any;
@@ -2748,11 +2790,15 @@ export class DatabaseService {
         notifyThresholdAlerts: true,
         notifyAdvancedAlerts: true,
         notifyDiskLow: true,
+        notifyConnectivityRecovery: true,
+        notifySparingResponse: true,
         diskFreePercentThreshold: 10,
         cooldownMinutes: 30,
         lastThresholdSentAt: null,
         lastAdvancedSentAt: null,
         lastDiskAlertAt: null,
+        lastConnectivitySentAt: null,
+        lastSparingResponseSentAt: null,
         updatedAt: 0,
       };
     }
@@ -2766,12 +2812,18 @@ export class DatabaseService {
       notifyThresholdAlerts: row.notify_threshold_alerts == null ? true : Boolean(row.notify_threshold_alerts),
       notifyAdvancedAlerts: row.notify_advanced_alerts == null ? true : Boolean(row.notify_advanced_alerts),
       notifyDiskLow: row.notify_disk_low == null ? true : Boolean(row.notify_disk_low),
+      notifyConnectivityRecovery:
+        row.notify_connectivity_recovery == null ? true : Boolean(row.notify_connectivity_recovery),
+      notifySparingResponse:
+        row.notify_sparing_response == null ? true : Boolean(row.notify_sparing_response),
       diskFreePercentThreshold:
         typeof row.disk_free_percent_threshold === 'number' ? row.disk_free_percent_threshold : 10,
       cooldownMinutes: Math.max(1, row.cooldown_minutes ?? 30),
       lastThresholdSentAt: row.last_threshold_sent_at ?? null,
       lastAdvancedSentAt: row.last_advanced_sent_at ?? null,
       lastDiskAlertAt: row.last_disk_alert_at ?? null,
+      lastConnectivitySentAt: row.last_connectivity_sent_at ?? null,
+      lastSparingResponseSentAt: row.last_sparing_response_sent_at ?? null,
       updatedAt: row.updated_at ?? 0,
     };
   }
@@ -2785,6 +2837,8 @@ export class DatabaseService {
     notifyThresholdAlerts?: boolean;
     notifyAdvancedAlerts?: boolean;
     notifyDiskLow?: boolean;
+    notifyConnectivityRecovery?: boolean;
+    notifySparingResponse?: boolean;
     diskFreePercentThreshold?: number;
     cooldownMinutes?: number;
   }): void {
@@ -2805,6 +2859,14 @@ export class DatabaseService {
       notifyAdvancedAlerts:
         updates.notifyAdvancedAlerts !== undefined ? updates.notifyAdvancedAlerts : cur.notifyAdvancedAlerts,
       notifyDiskLow: updates.notifyDiskLow !== undefined ? updates.notifyDiskLow : cur.notifyDiskLow,
+      notifyConnectivityRecovery:
+        updates.notifyConnectivityRecovery !== undefined
+          ? updates.notifyConnectivityRecovery
+          : cur.notifyConnectivityRecovery,
+      notifySparingResponse:
+        updates.notifySparingResponse !== undefined
+          ? updates.notifySparingResponse
+          : cur.notifySparingResponse,
       diskFreePercentThreshold:
         updates.diskFreePercentThreshold !== undefined
           ? Math.max(0, Math.min(100, updates.diskFreePercentThreshold))
@@ -2819,6 +2881,7 @@ export class DatabaseService {
         `UPDATE whatsapp_notification_settings SET
           enabled = ?, api_base_url = ?, token = ?, secret_key = ?, phone_numbers = ?,
           notify_threshold_alerts = ?, notify_advanced_alerts = ?, notify_disk_low = ?,
+          notify_connectivity_recovery = ?, notify_sparing_response = ?,
           disk_free_percent_threshold = ?, cooldown_minutes = ?, updated_at = ?
         WHERE id = 'default'`
       )
@@ -2831,6 +2894,8 @@ export class DatabaseService {
         s.notifyThresholdAlerts ? 1 : 0,
         s.notifyAdvancedAlerts ? 1 : 0,
         s.notifyDiskLow ? 1 : 0,
+        s.notifyConnectivityRecovery ? 1 : 0,
+        s.notifySparingResponse ? 1 : 0,
         s.diskFreePercentThreshold,
         s.cooldownMinutes,
         now
@@ -2838,7 +2903,7 @@ export class DatabaseService {
   }
 
   setWhatsAppLastSent(
-    kind: 'threshold' | 'advanced' | 'disk',
+    kind: 'threshold' | 'advanced' | 'disk' | 'connectivity' | 'sparing',
     at: number
   ): void {
     const col =
@@ -2846,7 +2911,11 @@ export class DatabaseService {
         ? 'last_threshold_sent_at'
         : kind === 'advanced'
           ? 'last_advanced_sent_at'
-          : 'last_disk_alert_at';
+          : kind === 'disk'
+            ? 'last_disk_alert_at'
+            : kind === 'connectivity'
+              ? 'last_connectivity_sent_at'
+              : 'last_sparing_response_sent_at';
     this.db
       .prepare(`UPDATE whatsapp_notification_settings SET ${col} = ? WHERE id = ?`)
       .run(at, 'default');

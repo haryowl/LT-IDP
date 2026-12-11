@@ -5,12 +5,17 @@ import type { DatabaseService } from './database';
 import type { Publisher, RealtimeData } from '../types';
 import { getTransmissionTelemetry } from './transmissionTelemetry';
 import {
+  MAX_PENDING_QUEUE_ITEMS,
+  QUEUE_DRAIN_INTERVAL_MS,
+  SCHEDULED_CATCHUP_DELAY_MS,
   clearPublisherFlushTimer,
   clearScheduledPublisherTimer,
   collectScheduledPublishBatch,
   computeScheduledPublishWindow,
   getScheduledIntervalMs,
+  hasScheduledBacklog,
   isScheduledPublishingEnabled,
+  shouldUseWindowOnlyForScheduled,
   syncPublisherDeliveryTimers,
 } from './scheduledPublisherHelpers';
 
@@ -21,6 +26,8 @@ interface HttpClientConnection {
   flushTimer?: NodeJS.Timeout;
   scheduledTimer?: NodeJS.Timeout;
   scheduledPublishInFlight?: boolean;
+  queueDrainTimer?: NodeJS.Timeout;
+  queueDrainInFlight?: boolean;
 }
 
 interface HttpLikeConfig {
@@ -195,6 +202,7 @@ export class HttpClientService extends EventEmitter {
       };
 
       this.connections.set(publisherId, connection);
+      connection.queueDrainTimer = setInterval(() => this.runQueueMaintenance(publisherId), QUEUE_DRAIN_INTERVAL_MS);
       this.emit('started', publisherId);
       this.emit('log', {
         type: 'publisher',
@@ -207,6 +215,8 @@ export class HttpClientService extends EventEmitter {
 
       if (!isScheduledPublishingEnabled(publisher)) {
         this.processBufferQueue(publisherId);
+      } else {
+        this.triggerScheduledCatchUp(publisherId);
       }
 
       const cadence = syncPublisherDeliveryTimers(connection, publisher, {
@@ -247,6 +257,10 @@ export class HttpClientService extends EventEmitter {
     connection.flushTimer = undefined;
     clearScheduledPublisherTimer(connection.scheduledTimer);
     connection.scheduledTimer = undefined;
+    if (connection.queueDrainTimer) {
+      clearInterval(connection.queueDrainTimer);
+      connection.queueDrainTimer = undefined;
+    }
 
     await this.flushBuffer(publisherId);
     this.connections.delete(publisherId);
@@ -329,16 +343,25 @@ export class HttpClientService extends EventEmitter {
         });
       } catch (error: any) {
         console.error(`   ❌ [HTTP PUBLISHER] "${publisher.name}" PUBLISH FAILED: ${error.message}`);
+        // Keep the reading so it is delivered once the endpoint is reachable again.
+        this.db.enqueueBuffer({
+          publisherId,
+          data,
+          timestamp: Date.now(),
+          attempts: 0,
+          status: 'pending',
+        });
         this.emit('log', {
           type: 'publisher',
           level: 'error',
-          message: `Failed to publish data: ${data.mappingName} = ${data.value} - ${error.message}`,
+          message: `Failed to publish data: ${data.mappingName} = ${data.value} - ${error.message} (queued for retry)`,
           publisherId,
           publisherName: publisher.name,
           timestamp: Date.now(),
           error: error.message,
         });
-        throw error;
+        // Already queued: skip the in-memory batch buffer so mode "both" does not send it twice.
+        return;
       }
     }
 
@@ -477,27 +500,97 @@ export class HttpClientService extends EventEmitter {
       console.log(`   ⏸️  [HTTP PUBLISHER] "${publisher.name}" skipping processBufferQueue because scheduled publishing is enabled`);
       return;
     }
-    const pendingItems = this.db.getPendingBufferItems(publisherId, 1000);
-
-    for (const item of pendingItems) {
-      try {
-        const payload = this.formatPayload(publisher, item.data);
-        await this.sendRequest(connection, payload);
-        // Delete immediately — original pending snapshot never had status 'sent'
-        this.db.deleteBufferItem(item.id);
-      } catch (error: any) {
-        console.error(`Error sending buffered item ${item.id}:`, error);
-        const newAttempts = item.attempts + 1;
-        if (newAttempts >= (publisher.retryAttempts || 3)) {
-          this.db.updateBufferItemStatus(item.id, 'failed', newAttempts);
-        } else {
-          this.db.updateBufferItemStatus(item.id, 'pending', newAttempts);
-        }
-        if (publisher.retryDelay) {
-          await new Promise((resolve) => setTimeout(resolve, publisher.retryDelay));
-        }
-      }
+    if (connection.queueDrainInFlight) {
+      return;
     }
+    connection.queueDrainInFlight = true;
+
+    try {
+      let sentTotal = 0;
+      let unreachable = false;
+      // Drain the whole backlog, not just the first page, until the endpoint becomes unreachable.
+      while (!unreachable) {
+        const pendingItems = this.db.getPendingBufferItems(publisherId, 500);
+        if (pendingItems.length === 0) break;
+
+        let sentThisPass = 0;
+        for (const item of pendingItems) {
+          try {
+            const payload = this.formatPayload(publisher, item.data);
+            await this.sendRequest(connection, payload);
+            // Delete immediately — original pending snapshot never had status 'sent'
+            this.db.deleteBufferItem(item.id);
+            sentThisPass++;
+          } catch (error: any) {
+            // No HTTP response means the network/endpoint is down: keep the rest pending, no attempt burned.
+            if (!error?.response) {
+              unreachable = true;
+              break;
+            }
+            console.error(`Error sending buffered item ${item.id}:`, error.message);
+            const newAttempts = item.attempts + 1;
+            if (newAttempts >= (publisher.retryAttempts || 3)) {
+              this.db.updateBufferItemStatus(item.id, 'failed', newAttempts);
+            } else {
+              this.db.updateBufferItemStatus(item.id, 'pending', newAttempts);
+            }
+            if (publisher.retryDelay) {
+              await new Promise((resolve) => setTimeout(resolve, publisher.retryDelay));
+            }
+          }
+        }
+
+        sentTotal += sentThisPass;
+        if (sentThisPass === 0) break;
+      }
+
+      if (sentTotal > 0) {
+        console.log(`   📬 [HTTP PUBLISHER] "${publisher.name}" delivered ${sentTotal} queued item(s)`);
+        this.emit('log', {
+          type: 'publisher',
+          level: 'info',
+          message: `Delivered ${sentTotal} queued item(s) after connection recovered`,
+          publisherId,
+          publisherName: publisher.name,
+          timestamp: Date.now(),
+          data: { itemCount: sentTotal, url: publisher.httpUrl },
+        });
+      }
+    } finally {
+      connection.queueDrainInFlight = false;
+    }
+  }
+
+  /** Periodic retry for offline-queued items and scheduled backlog; also bounds queue growth. */
+  private runQueueMaintenance(publisherId: string): void {
+    const connection = this.connections.get(publisherId);
+    if (!connection) return;
+
+    try {
+      const trimmed = this.db.trimPendingBufferItems(publisherId, MAX_PENDING_QUEUE_ITEMS);
+      if (trimmed > 0) {
+        console.warn(`   ⚠️  [HTTP PUBLISHER] "${connection.publisher.name}" dropped ${trimmed} oldest queued item(s) (cap ${MAX_PENDING_QUEUE_ITEMS})`);
+      }
+    } catch (err: any) {
+      console.warn(`Queue trim failed for publisher ${publisherId}: ${err?.message}`);
+    }
+
+    if (isScheduledPublishingEnabled(this.resolvePublisher(publisherId))) {
+      this.triggerScheduledCatchUp(publisherId);
+    } else {
+      void this.processBufferQueue(publisherId);
+    }
+  }
+
+  /** Send missed schedule windows after an outage without waiting for the next boundary. */
+  private triggerScheduledCatchUp(publisherId: string): void {
+    const connection = this.connections.get(publisherId);
+    if (!connection || connection.scheduledPublishInFlight) return;
+    const publisher = connection.publisher;
+    const intervalMs = getScheduledIntervalMs(publisher.scheduledInterval, publisher.scheduledIntervalUnit);
+    if (!intervalMs || !hasScheduledBacklog(this.db, publisherId, intervalMs)) return;
+    console.log(`   ⏪ [HTTP PUBLISHER] "${publisher.name}" catching up missed scheduled windows`);
+    void this.performScheduledPublish(publisherId);
   }
 
   private formatPayload(publisher: Publisher, data: RealtimeData): any {
@@ -563,6 +656,7 @@ export class HttpClientService extends EventEmitter {
     if (!isScheduledPublishingEnabled(publisher)) return;
 
     connection.scheduledPublishInFlight = true;
+    let cursorAdvanced = false;
 
     try {
       const mappingsList = this.db.getParameterMappings();
@@ -573,15 +667,23 @@ export class HttpClientService extends EventEmitter {
       const intervalMs = getScheduledIntervalMs(publisher.scheduledInterval, publisher.scheduledIntervalUnit);
       if (!intervalMs) return;
 
+      // Only completed owed windows — never the open current interval (that was "not pending" live data).
       const window = computeScheduledPublishWindow(this.db, publisherId, intervalMs);
-      if (!window) return;
+      if (!window) {
+        console.log(
+          `   ⏸️  [HTTP PUBLISHER] "${publisher.name}" scheduled tick skipped - no completed owed window yet`
+        );
+        return;
+      }
       const { from, to, bucketTs } = window;
+      const windowOnly = shouldUseWindowOnlyForScheduled(window, intervalMs);
       const batch = collectScheduledPublishBatch(
         this.db,
         publisher,
         publisherId,
         window,
-        effectiveMappingIds
+        effectiveMappingIds,
+        { windowOnly }
       );
 
       if (batch.length === 0) {
@@ -589,6 +691,7 @@ export class HttpClientService extends EventEmitter {
           `   ⚠️  [HTTP PUBLISHER] "${publisher.name}" no data for scheduled tick (${new Date(from).toISOString()} – ${new Date(to).toISOString()})`
         );
         this.db.setScheduledPublishCursor(publisherId, to);
+        cursorAdvanced = true;
         return;
       }
 
@@ -626,6 +729,7 @@ export class HttpClientService extends EventEmitter {
         this.db.markBufferItemsSentInRange(publisherId, from, to);
       }
       this.db.setScheduledPublishCursor(publisherId, to);
+      cursorAdvanced = true;
 
       this.emit('log', {
         type: 'publisher',
@@ -648,6 +752,13 @@ export class HttpClientService extends EventEmitter {
       });
     } finally {
       connection.scheduledPublishInFlight = false;
+      if (cursorAdvanced) {
+        const intervalMs = getScheduledIntervalMs(publisher.scheduledInterval, publisher.scheduledIntervalUnit);
+        if (intervalMs && hasScheduledBacklog(this.db, publisherId, intervalMs)) {
+          // More missed windows remain: send the next one shortly instead of waiting a full interval.
+          setTimeout(() => this.triggerScheduledCatchUp(publisherId), SCHEDULED_CATCHUP_DELAY_MS);
+        }
+      }
     }
   }
 

@@ -10,6 +10,21 @@ export function isScheduledPublishingEnabled(publisher: Publisher | undefined | 
   );
 }
 
+/** How often a running publisher retries its pending offline queue / scheduled backlog. */
+export const QUEUE_DRAIN_INTERVAL_MS = 15_000;
+
+/** Per-publisher cap on pending offline rows; the oldest rows are dropped beyond this. */
+export const MAX_PENDING_QUEUE_ITEMS = 50_000;
+
+/** Pause between catch-up windows so a long outage does not flood the broker/endpoint. */
+export const SCHEDULED_CATCHUP_DELAY_MS = 250;
+
+/**
+ * Timers often fire a few ms early. Treat "almost at the next boundary" as that boundary so an
+ * on-time tick is not skipped, without opening the door to mid-interval publishes.
+ */
+export const SCHEDULED_BOUNDARY_GRACE_MS = 100;
+
 /** Clear setTimeout (initial delay) and setInterval (recurring tick) from the same handle slot. */
 export function clearScheduledPublisherTimer(timer?: NodeJS.Timeout): void {
   if (timer === undefined) return;
@@ -91,28 +106,93 @@ export function getScheduledIntervalMs(
 }
 
 /**
- * Next aligned window [from, to) where `to` is an epoch-aligned boundary strictly after `from`.
- * Payload bucket timestamp = `to` (exclusive end of the window).
+ * Latest schedule boundary that is fully closed (end of the newest complete window).
+ * A small grace accepts timers that fire a few ms early so on-time ticks are not skipped.
+ */
+export function latestCompleteBoundary(
+  intervalMs: number,
+  now: number = Date.now(),
+  graceMs: number = SCHEDULED_BOUNDARY_GRACE_MS
+): number {
+  if (intervalMs <= 0) return 0;
+  const floored = Math.floor(now / intervalMs) * intervalMs;
+  const next = floored + intervalMs;
+  if (now + Math.max(0, graceMs) >= next) {
+    return next;
+  }
+  return floored;
+}
+
+/**
+ * Next owed completed window [from, to), or null when nothing should be published yet.
+ *
+ * Critical: never returns a window with `to` past the latest complete boundary. That was the
+ * bug that transmitted "current/not-pending" scheduled data (live snapshot for the open interval)
+ * right after catch-up when the timer fired mid-interval.
  */
 export function computeScheduledPublishWindow(
-  db: DatabaseService,
+  db: Pick<DatabaseService, 'getScheduledPublishCursor'>,
   publisherId: string,
-  intervalMs: number
+  intervalMs: number,
+  now: number = Date.now()
 ): { from: number; to: number; bucketTs: number } | null {
   if (intervalMs <= 0) return null;
-  const now = Date.now();
-  let to = Math.ceil(now / intervalMs) * intervalMs;
+  const latestComplete = latestCompleteBoundary(intervalMs, now);
+  if (latestComplete < intervalMs) return null;
+
   const cursor = db.getScheduledPublishCursor(publisherId);
-  const from = cursor !== undefined ? cursor : to - intervalMs;
-  // At most one schedule interval per tick (steady cadence when catching up after outages).
-  const maxTo = from + intervalMs;
-  if (to > maxTo) {
-    to = maxTo;
+  // No cursor yet: only the newest complete window is owed (avoid replaying unbounded history).
+  const from = cursor !== undefined ? cursor : latestComplete - intervalMs;
+  const to = from + intervalMs;
+
+  // Caught up, or mid-interval with nothing completed beyond the cursor.
+  if (to > latestComplete) {
+    return null;
   }
-  while (to <= from) {
-    to += intervalMs;
+  // Guard against a corrupted cursor ahead of "now".
+  if (from >= latestComplete) {
+    return null;
   }
+
   return { from, to, bucketTs: to };
+}
+
+/**
+ * True when at least one completed schedule window is still unsent.
+ * With no cursor, the newest complete window is treated as owed once.
+ */
+export function hasScheduledBacklog(
+  db: Pick<DatabaseService, 'getScheduledPublishCursor'>,
+  publisherId: string,
+  intervalMs: number,
+  now: number = Date.now()
+): boolean {
+  if (intervalMs <= 0) return false;
+  return computeScheduledPublishWindow(db, publisherId, intervalMs, now) !== null;
+}
+
+/**
+ * A completed window being published after its end must use data recorded inside that window
+ * (no live snapshot fill). On-time ticks at the exact boundary keep snapshot fallback when the
+ * window has no samples.
+ */
+export function isCatchUpWindow(window: { to: number }, intervalMs: number, now: number = Date.now()): boolean {
+  if (intervalMs <= 0) return false;
+  const latestComplete = latestCompleteBoundary(intervalMs, now);
+  return window.to <= latestComplete && now > window.to;
+}
+
+/**
+ * Whether this scheduled tick must not fall back to a live global snapshot.
+ * Based only on how late the window is — not on backlog — so on-time ticks can still use
+ * empty-window snapshot fallback, while every delayed/catch-up window stays window-only.
+ */
+export function shouldUseWindowOnlyForScheduled(
+  window: { to: number },
+  intervalMs: number,
+  now: number = Date.now()
+): boolean {
+  return isCatchUpWindow(window, intervalMs, now);
 }
 
 /** Delay until the next epoch-aligned boundary (e.g. next 5-minute mark). */
@@ -202,26 +282,28 @@ function buildWindowBatch(
 
 /**
  * One batch per scheduled tick, according to publisher mode:
- * - realtime: latest historical value per mapping (global)
- * - buffer: latest value per mapping inside the schedule window
- * - both: window latest-per-mapping if any, otherwise global snapshot
+ * - realtime: latest value per mapping inside the schedule window; global snapshot only if
+ *   the window is empty and this is not a catch-up (so outages still republish pending interval data)
+ * - buffer: latest value per mapping inside the schedule window (no snapshot fallback)
+ * - both: window latest-per-mapping if any, otherwise global snapshot (unless windowOnly)
  *
  * Window collection is isolated so a bad/slow history query cannot block the
- * realtime fallback used by mode "both".
+ * snapshot fallback used by mode "both" / on-time "realtime".
+ *
+ * `windowOnly` (catch-up after an outage) builds every mode from data recorded inside the window,
+ * so missed intervals are never filled with the current live value.
  */
 export function collectScheduledPublishBatch(
   db: DatabaseService,
   publisher: Publisher,
   publisherId: string,
   window: { from: number; to: number; bucketTs: number },
-  effectiveMappingIds: string[]
+  effectiveMappingIds: string[],
+  options?: { windowOnly?: boolean }
 ): RealtimeData[] {
   const mode = (publisher.mode || 'realtime').toLowerCase();
   const { from, to, bucketTs } = window;
-
-  if (mode === 'realtime') {
-    return buildSnapshotBatch(db, effectiveMappingIds, bucketTs);
-  }
+  const windowOnly = !!options?.windowOnly;
 
   let windowBatch: RealtimeData[] = [];
   try {
@@ -230,11 +312,16 @@ export function collectScheduledPublishBatch(
     windowBatch = [];
   }
 
+  // Catch-up / late windows: never substitute live values for a missed interval.
+  if (windowOnly) {
+    return windowBatch;
+  }
+
   if (mode === 'buffer') {
     return windowBatch;
   }
 
-  // both (default for unknown modes): prefer window values, else live snapshot
+  // realtime and both: prefer what was recorded in this interval (covers reconnect inside one window).
   if (windowBatch.length > 0) return windowBatch;
   return buildSnapshotBatch(db, effectiveMappingIds, bucketTs);
 }

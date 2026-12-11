@@ -28,11 +28,20 @@ chmod +x scripts/deploy-linux.sh
 - `INSTALL_DIR` – where to install (default: `/opt/lt-idp`)
 - `DATA_DIR` – where to store data (default: `$HOME/lt-idp-data`)
 - `PORT` – HTTP port (default: `3001`)
+- `BRANCH` – branch to clone/switch to (default: stay on the branch already checked out; fresh installs use `main`)
+
+Re-running the script on an existing install pulls the **current branch** (it no longer resets to `main`), rebuilds, and restarts PM2.
 
 Example:
 
 ```bash
 DATA_DIR=/var/lib/lt-idp PORT=80 sudo -E ./scripts/deploy-linux.sh
+```
+
+To deploy a specific branch (for example a fix that is not merged yet):
+
+```bash
+BRANCH=cursor/transform-expression-test-d410 ./scripts/deploy-linux.sh
 ```
 
 After deployment, open `http://YOUR_SERVER_IP:3001` in a browser.
@@ -184,3 +193,5 @@ For a **headless server without display**, Electron may need a virtual display (
 ---
 
 **Repository:** [https://github.com/haryowl/LT-IDP](https://github.com/haryowl/LT-IDP.git)
+
+For Windows, see [INSTALL-WINDOWS.md](INSTALL-WINDOWS.md). For a combined guide, see [INSTALLATION.md](INSTALLATION.md).
