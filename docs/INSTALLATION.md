@@ -4,6 +4,8 @@ This document walks through a **new machine** setup for **Ubuntu Linux** and **W
 
 **https://github.com/haryowl/LT-IDP**
 
+**Short step-by-step (recommended):** [CLEAR-INSTALL-UPDATE-GUIDE.md](CLEAR-INSTALL-UPDATE-GUIDE.md) — new Windows/Linux install + updating existing PCs.
+
 Platform-focused guides (same repo):
 
 - **Windows:** [INSTALL-WINDOWS.md](INSTALL-WINDOWS.md) — also `scripts/deploy-windows.ps1`

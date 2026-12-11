@@ -15,6 +15,8 @@ You can run LT-IDP as:
 
 **Default login (change immediately):** username **`admin`**, password **`admin`** (created on first database initialization).
 
+**Short checklist (new install + update):** [CLEAR-INSTALL-UPDATE-GUIDE.md](CLEAR-INSTALL-UPDATE-GUIDE.md)
+
 ---
 
 ## Quick start (checklist)

@@ -4,6 +4,8 @@ Use these steps to deploy the app on an **Ubuntu server** by cloning from GitHub
 
 You can run LT-IDP as a **web application** (recommended on headless servers) or as an **Electron desktop app** (requires a display or Xvfb).
 
+**Short checklist (new install + update):** [CLEAR-INSTALL-UPDATE-GUIDE.md](CLEAR-INSTALL-UPDATE-GUIDE.md)
+
 ---
 
 ## Quick deploy (one script)
