@@ -183,7 +183,17 @@ try {
 
   Write-Log "[4/5] Building web app..."
   & $npm run build:web
-  if ($LASTEXITCODE -ne 0) { throw "npm run build:web failed" }
+  if ($LASTEXITCODE -ne 0) {
+    Write-Log "ERROR: build:web failed (often corrupted node_modules). Retrying clean install..."
+    if (Test-Path -LiteralPath (Join-Path $InstallDir "node_modules")) {
+      Remove-Item -Recurse -Force (Join-Path $InstallDir "node_modules")
+    }
+    Remove-Item Env:NODE_ENV -ErrorAction SilentlyContinue
+    & $npm install --no-audit --no-fund --include=dev
+    if ($LASTEXITCODE -ne 0) { throw "npm install failed during clean retry" }
+    & $npm run build:web
+    if ($LASTEXITCODE -ne 0) { throw "npm run build:web failed after clean install — service was NOT restarted" }
+  }
 
   if (-not $SkipNative) {
     Write-Log "[4b/5] Rebuilding native modules (best effort)..."

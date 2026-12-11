@@ -318,11 +318,35 @@ Browser: grouped sidebar + **System updates** menu should be present.
 | Symptom | Fix |
 |---------|-----|
 | `vite: not found` during update | `npm install --include=dev` then `npm run build:web` (fixed on latest `main`) |
+| Build fails with `Unexpected character` / garbage in `lodash` under `node_modules` | Corrupted `node_modules`. Clean reinstall (Linux example below) |
 | Windows update UI: empty log | Run `.\scripts\update-lt-idp.ps1` once from PowerShell (see §3 Option A) |
 | `Access denied` on Scheduled Task | Open **Administrator** PowerShell, then Stop/Start the task |
 | `git pull` blocked (dirty files) | `git checkout -- ecosystem.config.cjs package-lock.json` then pull again |
 | Site down after build | Restart the service (table above), then Ctrl+Shift+R |
 | Wrong Node version | Switch to Node 18/20/22; avoid 24+ |
+
+### Corrupted `node_modules` (Linux)
+
+```bash
+cd /opt/lt-idp
+git pull --ff-only origin main
+rm -rf node_modules
+npm install --include=dev --no-audit --no-fund
+npm run build:web
+pm2 restart lt-idp
+```
+
+### Corrupted `node_modules` (Windows)
+
+```powershell
+cd $HOME\LT-IDP
+git pull --ff-only origin main
+Remove-Item -Recurse -Force node_modules
+npm.cmd install --include=dev --no-audit --no-fund
+npm.cmd run build:web
+Get-Process node -ErrorAction SilentlyContinue | Stop-Process -Force
+Start-ScheduledTask -TaskName "LT-IDP Web"
+```
 
 ---
 
