@@ -71,12 +71,54 @@ export function isUpdateLockActive(root: string = repoRoot()): boolean {
     try {
       process.kill(pid, 0);
       return true;
-    } catch {
-      return false; // stale
+    } catch (err: any) {
+      // On Windows, EPERM means the process exists but we can't signal it.
+      if (err && (err.code === 'EPERM' || err.errno === -4048)) return true;
+      return false; // ESRCH / missing → stale
     }
   } catch {
     return true;
   }
+}
+
+function stampNow(): string {
+  const d = new Date();
+  const p = (n: number) => String(n).padStart(2, '0');
+  return (
+    `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-` +
+    `${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`
+  );
+}
+
+function appendUpdateBootstrapLog(logsDir: string, lines: string[]): string {
+  fs.mkdirSync(logsDir, { recursive: true });
+  const file = path.join(logsDir, `update-${stampNow()}.log`);
+  const body = lines.map((l) => `[${new Date().toISOString()}] ${l}`).join('\n') + '\n';
+  fs.writeFileSync(file, body, 'utf8');
+  return file;
+}
+
+function windowsPowershellExe(): string {
+  const root = process.env.SystemRoot || process.env.windir || 'C:\\Windows';
+  return path.join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+}
+
+/** Ensure git/npm are findable when the service runs as SYSTEM / Task Scheduler. */
+function enrichWindowsPath(env: NodeJS.ProcessEnv): string {
+  const extras = [
+    path.dirname(process.execPath),
+    path.join(process.env['ProgramFiles'] || 'C:\\Program Files', 'Git', 'cmd'),
+    path.join(process.env['ProgramFiles'] || 'C:\\Program Files', 'nodejs'),
+    'C:\\nvm4w\\nodejs',
+    path.join(process.env.LOCALAPPDATA || '', 'Programs', 'nodejs'),
+    path.join(process.env.SystemRoot || 'C:\\Windows', 'System32'),
+  ].filter(Boolean);
+  const current = env.Path || env.PATH || '';
+  return [...extras, current].join(';');
+}
+
+function psSingleQuote(value: string): string {
+  return `'${String(value).replace(/'/g, "''")}'`;
 }
 
 export function findLatestUpdateLog(root: string = repoRoot()): string | null {
@@ -194,6 +236,14 @@ export function startSystemUpdate(options?: {
     };
   }
 
+  // Drop stale lock files so a previous failed spawn cannot block the next attempt.
+  try {
+    const lock = lockPath(root);
+    if (fs.existsSync(lock)) fs.unlinkSync(lock);
+  } catch {
+    /* ignore */
+  }
+
   const scriptsDir = path.join(root, 'scripts');
   const isWin = process.platform === 'win32';
   const logHint = path.join(dataDir(root), 'logs');
@@ -209,32 +259,84 @@ export function startSystemUpdate(options?: {
     if (!fs.existsSync(ps1)) {
       return { started: false, logHint, error: `Missing script: ${ps1}` };
     }
-    const args = [
-      '-NoProfile',
-      '-ExecutionPolicy',
-      'Bypass',
-      '-File',
-      ps1,
-      '-InstallDir',
-      root,
-      '-Branch',
-      branch,
-      '-RestartDelay',
-      String(restartDelaySec),
-    ];
-    if (skipNative) args.push('-SkipNative');
 
-    // Do not inherit NODE_ENV=production into the updater — npm would skip vite.
-    const winEnv = { ...process.env, NODE_ENV: 'development' };
-    const child = spawn('powershell.exe', args, {
-      cwd: root,
-      detached: true,
-      stdio: 'ignore',
-      windowsHide: true,
-      env: winEnv,
-    });
-    child.unref();
-    return { started: true, pid: child.pid, logHint };
+    const data = dataDir(root);
+    const powershell = windowsPowershellExe();
+    if (!fs.existsSync(powershell)) {
+      return { started: false, logHint, error: `powershell.exe not found: ${powershell}` };
+    }
+
+    // Bootstrap log so the UI shows progress even if the updater fails to start.
+    const bootLog = appendUpdateBootstrapLog(logHint, [
+      'UI requested Windows update',
+      `Install dir: ${root}`,
+      `Data dir:    ${data}`,
+      `Script:      ${ps1}`,
+      `PowerShell:  ${powershell}`,
+      'Launching updater via Start-Process (detached from scheduled task)...',
+    ]);
+
+    // Launch a short-lived PowerShell that Start-Process'es the real updater, then exits.
+    // This breaks out of the Scheduled Task job object so Stop/kill of node does not
+    // kill the update mid-flight, and avoids silent spawn failures from a tiny PATH.
+    const skipNativeLit = skipNative ? ", '-SkipNative'" : '';
+    const launchCmd =
+      `$argList = @(` +
+      `'-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ${psSingleQuote(ps1)}, ` +
+      `'-InstallDir', ${psSingleQuote(root)}, ` +
+      `'-Branch', ${psSingleQuote(branch)}, ` +
+      `'-DataDir', ${psSingleQuote(data)}, ` +
+      `'-RestartDelay', '${restartDelaySec}'${skipNativeLit}` +
+      `); ` +
+      `Start-Process -FilePath ${psSingleQuote(powershell)} ` +
+      `-ArgumentList $argList ` +
+      `-WorkingDirectory ${psSingleQuote(root)} ` +
+      `-WindowStyle Hidden`;
+
+    const winEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      NODE_ENV: 'development',
+      DATA_DIR: data,
+      Path: enrichWindowsPath(process.env),
+    };
+
+    try {
+      const child = spawn(
+        powershell,
+        ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', launchCmd],
+        {
+          cwd: root,
+          detached: true,
+          stdio: 'ignore',
+          windowsHide: true,
+          env: winEnv,
+        }
+      );
+      child.on('error', (err) => {
+        try {
+          fs.appendFileSync(bootLog, `[${new Date().toISOString()}] ERROR launching updater: ${err.message}\n`);
+        } catch {
+          /* ignore */
+        }
+      });
+      child.unref();
+      try {
+        fs.appendFileSync(
+          bootLog,
+          `[${new Date().toISOString()}] Launcher pid ${child.pid || 'unknown'}; updater should write further lines shortly.\n`
+        );
+      } catch {
+        /* ignore */
+      }
+      return { started: true, pid: child.pid, logHint };
+    } catch (e: any) {
+      try {
+        fs.appendFileSync(bootLog, `[${new Date().toISOString()}] ERROR: ${e?.message || e}\n`);
+      } catch {
+        /* ignore */
+      }
+      return { started: false, logHint, error: e?.message || String(e) };
+    }
   }
 
   const sh = path.join(scriptsDir, 'update-lt-idp.sh');
