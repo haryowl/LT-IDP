@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Outlet, useNavigate, useLocation } from 'react-router-dom';
 import {
   Box,
@@ -16,6 +16,7 @@ import {
   Avatar,
   Menu,
   MenuItem,
+  Collapse,
 } from '@mui/material';
 import {
   Dashboard as DashboardIcon,
@@ -35,38 +36,116 @@ import {
   Email as EmailIcon,
   WhatsApp as WhatsAppIcon,
   SystemUpdateAlt as SystemUpdateAltIcon,
+  ExpandMore as ExpandMoreIcon,
+  ExpandLess as ExpandLessIcon,
 } from '@mui/icons-material';
 import { useAuthStore, type UserRole } from '../store/authStore';
 import api from '../api/client';
 
-const drawerWidth = 240;
+const drawerWidth = 260;
+const OPEN_GROUPS_KEY = 'lt-idp.nav.openGroups';
 
-type MenuItem = {
+type NavItem = {
   text: string;
   icon: React.ReactNode;
   path: string;
   roles?: UserRole[];
 };
 
-const menuItems: MenuItem[] = [
-  { text: 'Dashboard', icon: <DashboardIcon />, path: '/' },
-  { text: 'Modbus Devices', icon: <MemoryIcon />, path: '/modbus' },
-  { text: 'MQTT Devices', icon: <RouterIcon />, path: '/mqtt' },
-  { text: 'MQTT Broker', icon: <StorageIcon />, path: '/mqtt-broker' },
-  { text: 'Parameter Mappings', icon: <HubIcon />, path: '/mappings' },
-  { text: 'Publishers', icon: <PublishIcon />, path: '/publishers' },
-  { text: 'Threshold Rules', icon: <NotificationsActiveIcon />, path: '/threshold-rules' },
-  { text: 'Advanced Rules', icon: <NotificationsActiveIcon />, path: '/advanced-rules' },
-  { text: 'Monitoring', icon: <MonitorIcon />, path: '/monitoring' },
-  { text: 'Historical Data', icon: <HistoryIcon />, path: '/historical' },
-  { text: 'SPARING', icon: <CloudUploadIcon />, path: '/sparing', roles: ['admin', 'guest'] },
-  { text: 'TMAT (KLH)', icon: <CloudUploadIcon />, path: '/tmat', roles: ['admin', 'guest'] },
-  { text: 'Email notifications', icon: <EmailIcon />, path: '/email-notifications', roles: ['admin'] },
-  { text: 'WhatsApp notifications', icon: <WhatsAppIcon />, path: '/whatsapp-notifications', roles: ['admin'] },
-  { text: 'System updates', icon: <SystemUpdateAltIcon />, path: '/system-updates', roles: ['admin'] },
-  { text: 'Log Terminal', icon: <TerminalIcon />, path: '/log-terminal' },
-  { text: 'Settings', icon: <SettingsIcon />, path: '/settings' },
+type NavGroup = {
+  id: string;
+  label: string;
+  collapsible?: boolean;
+  items: NavItem[];
+};
+
+const menuGroups: NavGroup[] = [
+  {
+    id: 'overview',
+    label: 'Overview',
+    collapsible: true,
+    items: [{ text: 'Dashboard', icon: <DashboardIcon />, path: '/' }],
+  },
+  {
+    id: 'devices',
+    label: 'Devices',
+    collapsible: true,
+    items: [
+      { text: 'Modbus Devices', icon: <MemoryIcon />, path: '/modbus' },
+      { text: 'MQTT Devices', icon: <RouterIcon />, path: '/mqtt' },
+      { text: 'MQTT Broker', icon: <StorageIcon />, path: '/mqtt-broker' },
+    ],
+  },
+  {
+    id: 'data-mappings',
+    label: 'Data & Mappings',
+    collapsible: true,
+    items: [{ text: 'Parameter Mappings', icon: <HubIcon />, path: '/mappings' }],
+  },
+  {
+    id: 'data-forward',
+    label: 'Data Forward',
+    collapsible: true,
+    items: [
+      { text: 'Publishers', icon: <PublishIcon />, path: '/publishers' },
+      { text: 'SPARING', icon: <CloudUploadIcon />, path: '/sparing', roles: ['admin', 'guest'] },
+      { text: 'TMAT (KLH)', icon: <CloudUploadIcon />, path: '/tmat', roles: ['admin', 'guest'] },
+    ],
+  },
+  {
+    id: 'alerts-rules',
+    label: 'Alerts & Rules',
+    collapsible: true,
+    items: [
+      { text: 'Threshold Rules', icon: <NotificationsActiveIcon />, path: '/threshold-rules' },
+      { text: 'Advanced Rules', icon: <NotificationsActiveIcon />, path: '/advanced-rules' },
+    ],
+  },
+  {
+    id: 'monitoring-data',
+    label: 'Monitoring & Data',
+    collapsible: true,
+    items: [
+      { text: 'Monitoring', icon: <MonitorIcon />, path: '/monitoring' },
+      { text: 'Historical Data', icon: <HistoryIcon />, path: '/historical' },
+    ],
+  },
+  {
+    id: 'notifications',
+    label: 'Notifications',
+    collapsible: true,
+    items: [
+      { text: 'Email notifications', icon: <EmailIcon />, path: '/email-notifications', roles: ['admin'] },
+      { text: 'WhatsApp notifications', icon: <WhatsAppIcon />, path: '/whatsapp-notifications', roles: ['admin'] },
+    ],
+  },
+  {
+    id: 'system',
+    label: 'System',
+    collapsible: true,
+    items: [
+      { text: 'System updates', icon: <SystemUpdateAltIcon />, path: '/system-updates', roles: ['admin'] },
+      { text: 'Log Terminal', icon: <TerminalIcon />, path: '/log-terminal' },
+      { text: 'Settings', icon: <SettingsIcon />, path: '/settings' },
+    ],
+  },
 ];
+
+function itemVisible(item: NavItem, role: UserRole | null): boolean {
+  if (role === 'guest') return item.path === '/sparing' || item.path === '/tmat';
+  return !item.roles || (!!role && item.roles.includes(role));
+}
+
+function readStoredOpenGroups(): Record<string, boolean> | null {
+  try {
+    const raw = localStorage.getItem(OPEN_GROUPS_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
 
 const Layout: React.FC = () => {
   const navigate = useNavigate();
@@ -75,10 +154,45 @@ const Layout: React.FC = () => {
   const [mobileOpen, setMobileOpen] = useState(false);
   const [anchorEl, setAnchorEl] = useState<null | HTMLElement>(null);
 
-  const visibleMenuItems = menuItems.filter((item) => {
-    if (role === 'guest') return item.path === '/sparing' || item.path === '/tmat';
-    return !item.roles || (role && item.roles.includes(role));
+  const visibleGroups = useMemo(() => {
+    return menuGroups
+      .map((group) => ({
+        ...group,
+        items: group.items.filter((item) => itemVisible(item, role)),
+      }))
+      .filter((group) => group.items.length > 0);
+  }, [role]);
+
+  const defaultOpen = useMemo(() => {
+    const map: Record<string, boolean> = {};
+    for (const g of visibleGroups) map[g.id] = true;
+    return map;
+  }, [visibleGroups]);
+
+  const [openGroups, setOpenGroups] = useState<Record<string, boolean>>(() => {
+    return readStoredOpenGroups() || {};
   });
+
+  // Keep groups that contain the active route expanded.
+  useEffect(() => {
+    setOpenGroups((prev) => {
+      const next = { ...defaultOpen, ...prev };
+      for (const g of visibleGroups) {
+        if (g.items.some((i) => i.path === location.pathname)) {
+          next[g.id] = true;
+        }
+      }
+      return next;
+    });
+  }, [location.pathname, visibleGroups, defaultOpen]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(OPEN_GROUPS_KEY, JSON.stringify(openGroups));
+    } catch {
+      /* ignore */
+    }
+  }, [openGroups]);
 
   useEffect(() => {
     if (role === 'guest' && location.pathname !== '/sparing' && location.pathname !== '/tmat') {
@@ -109,6 +223,54 @@ const Layout: React.FC = () => {
     navigate('/login');
   };
 
+  const toggleGroup = (id: string) => {
+    setOpenGroups((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
+
+  const renderNavItem = (item: NavItem) => {
+    const selected = location.pathname === item.path;
+    return (
+      <ListItem key={item.path} disablePadding sx={{ mb: 0.25 }}>
+        <ListItemButton
+          selected={selected}
+          onClick={() => {
+            navigate(item.path);
+            setMobileOpen(false);
+          }}
+          aria-label={`Go to ${item.text}`}
+          sx={{
+            py: 0.7,
+            px: 1.5,
+            ml: 0.5,
+            borderRadius: 2,
+            transition: 'all 0.2s ease-in-out',
+            '&.Mui-selected': {
+              bgcolor: (theme) =>
+                theme.palette.mode === 'light' ? 'rgba(63, 81, 181, 0.10)' : 'action.selected',
+            },
+          }}
+        >
+          <ListItemIcon
+            sx={{
+              minWidth: 34,
+              color: selected ? 'primary.main' : 'text.secondary',
+            }}
+          >
+            {item.icon}
+          </ListItemIcon>
+          <ListItemText
+            primary={item.text}
+            primaryTypographyProps={{
+              fontSize: '0.85rem',
+              fontWeight: selected ? 600 : 500,
+              color: selected ? 'primary.main' : 'text.primary',
+            }}
+          />
+        </ListItemButton>
+      </ListItem>
+    );
+  };
+
   const drawer = (
     <Box sx={{ height: '100%', display: 'flex', flexDirection: 'column' }}>
       <Toolbar
@@ -133,42 +295,57 @@ const Layout: React.FC = () => {
         </Typography>
       </Toolbar>
       <Divider />
-      <List sx={{ flexGrow: 1, px: 1, py: 1.25 }}>
-        {visibleMenuItems.map((item) => (
-          <ListItem key={item.text} disablePadding sx={{ mb: 0.25 }}>
-            <ListItemButton
-              selected={location.pathname === item.path}
-              onClick={() => {
-                navigate(item.path);
-                setMobileOpen(false);
-              }}
-              aria-label={`Go to ${item.text}`}
-              sx={{
-                py: 0.75,
-                px: 1.5,
-                borderRadius: 2,
-                transition: 'all 0.2s ease-in-out',
-              }}
-            >
-              <ListItemIcon
+      <Box sx={{ flexGrow: 1, overflowY: 'auto', px: 1, py: 1.25 }}>
+        {visibleGroups.map((group) => {
+          const isOpen = openGroups[group.id] !== false;
+          const collapsible = group.collapsible !== false;
+          return (
+            <Box key={group.id} sx={{ mb: 1 }}>
+              <ListItemButton
+                onClick={() => (collapsible ? toggleGroup(group.id) : undefined)}
+                dense
+                disableRipple={!collapsible}
                 sx={{
-                  minWidth: 34,
-                  color: location.pathname === item.path ? 'primary.main' : 'text.secondary',
+                  py: 0.4,
+                  px: 1.25,
+                  borderRadius: 1.5,
+                  cursor: collapsible ? 'pointer' : 'default',
+                  '&:hover': {
+                    bgcolor: collapsible ? 'action.hover' : 'transparent',
+                  },
                 }}
+                aria-expanded={collapsible ? isOpen : undefined}
+                aria-label={`${group.label} menu section`}
               >
-                {item.icon}
-              </ListItemIcon>
-              <ListItemText
-                primary={item.text}
-                primaryTypographyProps={{
-                  fontSize: '0.85rem',
-                  fontWeight: location.pathname === item.path ? 600 : 500,
-                }}
-              />
-            </ListItemButton>
-          </ListItem>
-        ))}
-      </List>
+                <ListItemText
+                  primary={group.label}
+                  primaryTypographyProps={{
+                    variant: 'caption',
+                    sx: {
+                      fontSize: '0.68rem',
+                      fontWeight: 700,
+                      letterSpacing: '0.08em',
+                      textTransform: 'uppercase',
+                      color: 'text.secondary',
+                    },
+                  }}
+                />
+                {collapsible &&
+                  (isOpen ? (
+                    <ExpandLessIcon sx={{ fontSize: 18, color: 'text.disabled' }} />
+                  ) : (
+                    <ExpandMoreIcon sx={{ fontSize: 18, color: 'text.disabled' }} />
+                  ))}
+              </ListItemButton>
+              <Collapse in={!collapsible || isOpen} timeout="auto" unmountOnExit={false}>
+                <List dense disablePadding>
+                  {group.items.map(renderNavItem)}
+                </List>
+              </Collapse>
+            </Box>
+          );
+        })}
+      </Box>
     </Box>
   );
 
@@ -268,10 +445,7 @@ const Layout: React.FC = () => {
           </Menu>
         </Toolbar>
       </AppBar>
-      <Box
-        component="nav"
-        sx={{ width: { sm: drawerWidth }, flexShrink: { sm: 0 } }}
-      >
+      <Box component="nav" sx={{ width: { sm: drawerWidth }, flexShrink: { sm: 0 } }}>
         <Drawer
           variant="temporary"
           open={mobileOpen}
