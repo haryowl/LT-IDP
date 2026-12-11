@@ -82,9 +82,15 @@ try {
   $sha = (git rev-parse --short HEAD).Trim()
   Write-Log "Now at: $sha ($Branch)"
 
-  Write-Log "[3/5] npm install..."
-  & $npm.Source install --no-audit --no-fund
-  if ($LASTEXITCODE -ne 0) { throw "npm install failed" }
+  # Task Scheduler often sets NODE_ENV=production; that would skip vite/typescript.
+  # Force full install (also reinforced by project .npmrc production=false).
+  Write-Log "[3/5] npm install (including build tools)..."
+  $prevNodeEnv = $env:NODE_ENV
+  $env:NODE_ENV = $null
+  & $npm.Source install --no-audit --no-fund --include=dev
+  $installExit = $LASTEXITCODE
+  if ($null -ne $prevNodeEnv) { $env:NODE_ENV = $prevNodeEnv } else { Remove-Item Env:NODE_ENV -ErrorAction SilentlyContinue }
+  if ($installExit -ne 0) { throw "npm install failed" }
 
   Write-Log "[4/5] Building web app..."
   & $npm.Source run build:web

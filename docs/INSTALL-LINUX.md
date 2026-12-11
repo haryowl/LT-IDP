@@ -62,6 +62,16 @@ This pulls `main`, runs `npm install` + `npm run build:web`, and restarts PM2 (`
 
 Logs are written under `data/logs/update-*.log`.
 
+If the log shows `vite: not found` during `build:web`, the update inherited `NODE_ENV=production` and skipped build tools. Pull latest `main` (includes `.npmrc` + updater fix), then either re-run **Update now** or:
+
+```bash
+cd /opt/lt-idp
+git pull --ff-only origin main
+npm install --include=dev --no-audit --no-fund
+npm run build:web
+pm2 restart lt-idp
+```
+
 ---
 
 ## Manual install

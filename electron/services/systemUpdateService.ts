@@ -224,12 +224,14 @@ export function startSystemUpdate(options?: {
     ];
     if (skipNative) args.push('-SkipNative');
 
+    // Do not inherit NODE_ENV=production into the updater — npm would skip vite.
+    const winEnv = { ...process.env, NODE_ENV: 'development' };
     const child = spawn('powershell.exe', args, {
       cwd: root,
       detached: true,
       stdio: 'ignore',
       windowsHide: true,
-      env: { ...process.env },
+      env: winEnv,
     });
     child.unref();
     return { started: true, pid: child.pid, logHint };
@@ -245,12 +247,14 @@ export function startSystemUpdate(options?: {
     /* ignore */
   }
 
+  // Do not inherit NODE_ENV=production into the updater — npm would skip vite.
   const child = spawn('bash', [sh], {
     cwd: root,
     detached: true,
     stdio: 'ignore',
     env: {
       ...process.env,
+      NODE_ENV: 'development',
       INSTALL_DIR: root,
       BRANCH: branch,
       RESTART_DELAY: String(restartDelaySec),
