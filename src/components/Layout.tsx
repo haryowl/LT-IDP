@@ -34,6 +34,7 @@ import {
   Terminal as TerminalIcon,
   Email as EmailIcon,
   WhatsApp as WhatsAppIcon,
+  SystemUpdateAlt as SystemUpdateAltIcon,
 } from '@mui/icons-material';
 import { useAuthStore, type UserRole } from '../store/authStore';
 import api from '../api/client';
@@ -62,6 +63,7 @@ const menuItems: MenuItem[] = [
   { text: 'TMAT (KLH)', icon: <CloudUploadIcon />, path: '/tmat', roles: ['admin', 'guest'] },
   { text: 'Email notifications', icon: <EmailIcon />, path: '/email-notifications', roles: ['admin'] },
   { text: 'WhatsApp notifications', icon: <WhatsAppIcon />, path: '/whatsapp-notifications', roles: ['admin'] },
+  { text: 'System updates', icon: <SystemUpdateAltIcon />, path: '/system-updates', roles: ['admin'] },
   { text: 'Log Terminal', icon: <TerminalIcon />, path: '/log-terminal' },
   { text: 'Settings', icon: <SettingsIcon />, path: '/settings' },
 ];

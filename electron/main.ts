@@ -960,6 +960,27 @@ function setupIpcHandlers() {
     return whatsappNotificationService.getSettingsForApi();
   });
   ipcMain.handle('whatsappNotifications:test', async () => whatsappNotificationService.testWhatsApp());
+
+  ipcMain.handle('systemUpdates:status', async () => {
+    const { getSystemUpdateStatus } = await import('./services/systemUpdateService');
+    return getSystemUpdateStatus({ fetch: false });
+  });
+  ipcMain.handle('systemUpdates:check', async () => {
+    const { getSystemUpdateStatus } = await import('./services/systemUpdateService');
+    return getSystemUpdateStatus({ fetch: true });
+  });
+  ipcMain.handle('systemUpdates:apply', async (_, body) => {
+    const { startSystemUpdate } = await import('./services/systemUpdateService');
+    return startSystemUpdate({
+      branch: body?.branch || 'main',
+      skipNative: !!body?.skipNative,
+      restartDelaySec: 3,
+    });
+  });
+  ipcMain.handle('systemUpdates:log', async () => {
+    const { readUpdateLogTail } = await import('./services/systemUpdateService');
+    return readUpdateLogTail(null);
+  });
 }
 
 app.whenReady().then(async () => {

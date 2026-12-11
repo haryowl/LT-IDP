@@ -24,6 +24,11 @@ import { ThresholdPublishService } from '../electron/services/thresholdPublish';
 import { AdvancedRulesService } from '../electron/services/advancedRulesService';
 import { getLogger } from '../electron/services/logger';
 import { getSystemInfo } from '../electron/services/systemInfo';
+import {
+  getSystemUpdateStatus,
+  readUpdateLogTail,
+  startSystemUpdate,
+} from '../electron/services/systemUpdateService';
 import { GnssService, type GnssConfig } from '../electron/services/gnssService';
 import { runScheduledDataRetention } from '../electron/services/dataRetentionScheduler';
 import { SerialPort } from 'serialport';
@@ -984,6 +989,46 @@ app.get('/api/system/info', authMiddleware, async (req, res) => {
     res.json(info);
   } catch (e: any) {
     res.status(500).json({ error: e?.message || 'Failed to read system info' });
+  }
+});
+
+// ---------- System updates (admin) ----------
+app.get('/api/system/update/status', authMiddleware, async (req, res) => {
+  if ((req as any).user?.role !== 'admin') return res.status(403).json({ error: 'Admin only' });
+  try {
+    res.json(await getSystemUpdateStatus({ fetch: false }));
+  } catch (e: any) {
+    res.status(500).json({ error: e?.message || 'Failed to read update status' });
+  }
+});
+app.post('/api/system/update/check', authMiddleware, async (req, res) => {
+  if ((req as any).user?.role !== 'admin') return res.status(403).json({ error: 'Admin only' });
+  try {
+    res.json(await getSystemUpdateStatus({ fetch: true, remoteBranch: req.body?.branch || 'main' }));
+  } catch (e: any) {
+    res.status(500).json({ error: e?.message || 'Failed to check for updates' });
+  }
+});
+app.post('/api/system/update/apply', authMiddleware, async (req, res) => {
+  if ((req as any).user?.role !== 'admin') return res.status(403).json({ error: 'Admin only' });
+  try {
+    const result = startSystemUpdate({
+      branch: req.body?.branch || 'main',
+      skipNative: !!req.body?.skipNative,
+      restartDelaySec: 3,
+    });
+    if (!result.started) return res.status(409).json(result);
+    res.json(result);
+  } catch (e: any) {
+    res.status(500).json({ error: e?.message || 'Failed to start update' });
+  }
+});
+app.get('/api/system/update/log', authMiddleware, async (req, res) => {
+  if ((req as any).user?.role !== 'admin') return res.status(403).json({ error: 'Admin only' });
+  try {
+    res.json(await readUpdateLogTail(typeof req.query.path === 'string' ? req.query.path : null));
+  } catch (e: any) {
+    res.status(500).json({ error: e?.message || 'Failed to read update log' });
   }
 });
 

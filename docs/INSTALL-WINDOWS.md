@@ -336,6 +336,19 @@ In **Windows Power Options**, set Sleep to **Never** on always-on PCs.
 
 If it still dies, use NSSM as a real Windows service (section 6 Option B).
 
+### One-command update (recommended)
+
+From the install folder:
+
+```powershell
+cd $HOME\LT-IDP
+.\scripts\update-lt-idp.ps1
+```
+
+This pulls `main`, runs `npm install` + `npm run build:web`, and restarts the **LT-IDP Web** scheduled task.
+
+Or from the UI (admin): **System updates** → **Check for updates** → **Update now**.
+
 #### After `git pull` / `npm run build:web` the site is down
 
 Building does not keep the old Node process alive. Restart the task:
