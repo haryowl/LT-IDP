@@ -336,6 +336,29 @@ npm run build:web
 pm2 restart lt-idp
 ```
 
+### `npm install` network timeout (`ETIMEDOUT` to registry.npmjs.org)
+
+Do **not** run `build:web` / `pm2 restart` until install finishes successfully. Prefer `tmux` or `nohup` so SSH drops do not kill a long install:
+
+```bash
+cd /opt/lt-idp
+# optional: confirm registry reachability
+curl -I https://registry.npmjs.org/
+
+# longer retries (also set in project .npmrc on latest main)
+npm config set fetch-retries 5
+npm config set fetch-retry-mintimeout 20000
+npm config set fetch-retry-maxtimeout 120000
+npm config set fetch-timeout 300000
+
+unset NODE_ENV
+rm -rf node_modules
+nohup bash -lc 'npm install --include=dev --no-audit --no-fund && npm run build:web && pm2 restart lt-idp' > /tmp/lt-idp-update.out 2>&1 &
+tail -f /tmp/lt-idp-update.out
+```
+
+If install keeps timing out, fix DNS/proxy/firewall for `registry.npmjs.org`, then retry. The old UI stays running until a **successful** build + restart.
+
 ### Corrupted `node_modules` (Windows)
 
 ```powershell

@@ -86,12 +86,16 @@ log "Now at: $(git rev-parse --short HEAD) ($(git rev-parse --abbrev-ref HEAD))"
 
 npm_install() {
   # PM2 / systemd often set NODE_ENV=production; that would skip vite/typescript.
-  # Force full install (also reinforced by project .npmrc production=false).
-  npm install --no-audit --no-fund --include=dev
+  # Force full install (also reinforced by project .npmrc).
+  env -u NODE_ENV npm install --no-audit --no-fund --include=dev
 }
 
 build_web() {
-  npm run build:web
+  if [[ ! -x node_modules/.bin/vite ]] && [[ ! -f node_modules/vite/bin/vite.js ]]; then
+    log "ERROR: vite is missing after npm install (incomplete install / network timeout?)."
+    return 1
+  fi
+  env -u NODE_ENV npm run build:web
 }
 
 # PM2 / systemd often set NODE_ENV=production; that would skip vite/typescript.
