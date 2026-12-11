@@ -349,6 +349,19 @@ This pulls `main`, runs `npm install` + `npm run build:web`, and restarts the **
 
 Or from the UI (admin): **System updates** → **Check for updates** → **Update now**.
 
+If the UI says the update started but the log stays empty, the background PowerShell updater did not start (common under Task Scheduler / SYSTEM). Run the script once from an elevated PowerShell, then hard-refresh:
+
+```powershell
+cd $HOME\LT-IDP
+# Optional: clear a stale lock
+Remove-Item -Force "$env:ProgramData\LT-IDP\data\update.lock" -ErrorAction SilentlyContinue
+Remove-Item -Force ".\data\update.lock" -ErrorAction SilentlyContinue
+git checkout -- ecosystem.config.cjs package-lock.json 2>$null
+.\scripts\update-lt-idp.ps1 -DataDir "$env:ProgramData\LT-IDP\data"
+```
+
+Logs are written under `%ProgramData%\LT-IDP\data\logs\update-*.log` (same folder the UI reads when the service uses the default Windows data dir).
+
 #### After `git pull` / `npm run build:web` the site is down
 
 Building does not keep the old Node process alive. Restart the task:

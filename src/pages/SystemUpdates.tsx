@@ -218,8 +218,18 @@ const SystemUpdates: React.FC = () => {
         )}
         {status?.dirty && (
           <Alert severity="warning" sx={{ mt: 2 }}>
-            Local file changes may block a fast-forward pull. The update script resets{' '}
-            <code>ecosystem.config.cjs</code> only; other local edits may need manual cleanup.
+            Local file changes may block a fast-forward pull. The updater resets{' '}
+            <code>ecosystem.config.cjs</code> / <code>package-lock.json</code> and stashes other
+            local edits when needed.
+            {status.dirtyFiles?.length > 0 && (
+              <Box component="ul" sx={{ m: 0, pl: 2, mt: 1 }}>
+                {status.dirtyFiles.map((f) => (
+                  <li key={f}>
+                    <code>{f}</code>
+                  </li>
+                ))}
+              </Box>
+            )}
           </Alert>
         )}
       </Paper>
