@@ -1499,6 +1499,26 @@ server.on('upgrade', (req, socket, head) => {
     logger.info('TMAT scheduler started');
   }
 
+  runScheduledDataRetention(dbService);
+  setInterval(() => runScheduledDataRetention(dbService), 6 * 60 * 60 * 1000);
+
+  // Bind HTTP/WebSocket ASAP so the UI is reachable even while publishers /
+  // Modbus / MQTT broker auto-start (and scheduled catch-up) are still running.
+  await new Promise<void>((resolve, reject) => {
+    const onError = (err: Error) => {
+      server.off('listening', onListening);
+      reject(err);
+    };
+    const onListening = () => {
+      server.off('error', onError);
+      logger.info(`LT-IDP web server listening on http://0.0.0.0:${PORT}`);
+      resolve();
+    };
+    server.once('error', onError);
+    server.once('listening', onListening);
+    server.listen(PORT, '0.0.0.0');
+  });
+
   const publishers = dbService.getPublishers().filter((p: any) => p.enabled && p.autoStart);
   for (const pub of publishers) {
     try {
@@ -1522,11 +1542,7 @@ server.on('upgrade', (req, socket, head) => {
   if (brokerConfig?.autoStart) {
     try { await mqttBrokerService.start(brokerConfig); } catch (e: any) { logger.error('Auto-start broker', e?.message); }
   }
-
-  runScheduledDataRetention(dbService);
-  setInterval(() => runScheduledDataRetention(dbService), 6 * 60 * 60 * 1000);
-
-  server.listen(PORT, '0.0.0.0', () => {
-    logger.info(`LT-IDP web server listening on http://0.0.0.0:${PORT}`);
-  });
-})();
+})().catch((e) => {
+  logger.error('Fatal server startup error:', errMsg(e));
+  process.exit(1);
+});
