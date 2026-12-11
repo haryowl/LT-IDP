@@ -338,10 +338,16 @@ pm2 restart lt-idp
 
 ### `npm install` network timeout (`ETIMEDOUT` to registry.npmjs.org)
 
-Do **not** run `build:web` / `pm2 restart` until install finishes successfully. Prefer `tmux` or `nohup` so SSH drops do not kill a long install:
+Do **not** run `build:web` / `pm2 restart` until install finishes successfully. Prefer `tmux` or `nohup` so SSH drops do not kill a long install.
+
+**Important:** start **only one** `npm install` at a time. Two parallel installs corrupt `node_modules` (`TAR_ENTRY_ERROR ENOENT`).
 
 ```bash
 cd /opt/lt-idp
+# stop any leftover install jobs first
+pkill -f 'npm install' 2>/dev/null || true
+sleep 2
+
 # optional: confirm registry reachability
 curl -I https://registry.npmjs.org/
 
