@@ -84,8 +84,10 @@ if ! git pull --ff-only origin "$BRANCH"; then
 fi
 log "Now at: $(git rev-parse --short HEAD) ($(git rev-parse --abbrev-ref HEAD))"
 
-log "[3/5] npm install..."
-npm install --no-audit --no-fund
+# PM2 / systemd often set NODE_ENV=production; that would skip vite/typescript.
+# Force full install (also reinforced by project .npmrc production=false).
+log "[3/5] npm install (including build tools)..."
+npm install --no-audit --no-fund --include=dev
 
 log "[4/5] Building web app (frontend + server)..."
 npm run build:web
