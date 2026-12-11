@@ -2082,6 +2082,8 @@ export class DatabaseService {
   /**
    * Delete historical rows with timestamp strictly before cutoffMs.
    * When mappingIds is non-empty, only those mappings are affected.
+   * Prefer {@link pruneHistoricalDataBeforeTimestampBatch} for large tables so
+   * the Node event loop is not blocked for minutes.
    */
   pruneHistoricalDataBeforeTimestamp(cutoffMs: number, mappingIds?: string[]): { deleted: number } {
     if (mappingIds && mappingIds.length > 0) {
@@ -2092,6 +2094,39 @@ export class DatabaseService {
       return { deleted: Number(info.changes) };
     }
     const info = this.db.prepare(`DELETE FROM historical_data WHERE timestamp < ?`).run(cutoffMs);
+    return { deleted: Number(info.changes) };
+  }
+
+  /**
+   * Delete up to `limit` historical rows older than cutoffMs (one short transaction).
+   * Call repeatedly (yielding between calls) for non-blocking retention.
+   */
+  pruneHistoricalDataBeforeTimestampBatch(
+    cutoffMs: number,
+    limit = 5000,
+    mappingIds?: string[]
+  ): { deleted: number } {
+    const lim = Math.max(1, Math.min(50_000, Math.floor(limit)));
+    if (mappingIds && mappingIds.length > 0) {
+      const ph = mappingIds.map(() => '?').join(',');
+      const info = this.db
+        .prepare(
+          `DELETE FROM historical_data WHERE rowid IN (
+             SELECT rowid FROM historical_data
+             WHERE timestamp < ? AND mapping_id IN (${ph})
+             LIMIT ?
+           )`
+        )
+        .run(cutoffMs, ...mappingIds, lim);
+      return { deleted: Number(info.changes) };
+    }
+    const info = this.db
+      .prepare(
+        `DELETE FROM historical_data WHERE rowid IN (
+           SELECT rowid FROM historical_data WHERE timestamp < ? LIMIT ?
+         )`
+      )
+      .run(cutoffMs, lim);
     return { deleted: Number(info.changes) };
   }
 

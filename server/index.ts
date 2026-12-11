@@ -1516,15 +1516,18 @@ server.on('upgrade', (req, socket, head) => {
     server.listen(PORT, '0.0.0.0');
   });
 
-  // Defer retention so it never blocks the first HTTP responses.
+  // Retention is async/batched; delay first run so boot + UI stay responsive.
+  // A sync wipe of a large historical_data table used to freeze HTTP for minutes.
   setTimeout(() => {
-    try {
-      runScheduledDataRetention(dbService);
-    } catch (e: any) {
-      logger.error('Initial data retention failed:', errMsg(e));
-    }
-  }, 15_000);
-  setInterval(() => runScheduledDataRetention(dbService), 6 * 60 * 60 * 1000);
+    void runScheduledDataRetention(dbService).catch((e: any) =>
+      logger.error('Initial data retention failed:', errMsg(e))
+    );
+  }, 5 * 60_000);
+  setInterval(() => {
+    void runScheduledDataRetention(dbService).catch((e: any) =>
+      logger.error('Scheduled data retention failed:', errMsg(e))
+    );
+  }, 6 * 60 * 60 * 1000);
 
   const publishers = dbService.getPublishers().filter((p: any) => p.enabled && p.autoStart);
   for (const pub of publishers) {
