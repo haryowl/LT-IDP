@@ -167,6 +167,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
     save: (body: any) => ipcRenderer.invoke('whatsappNotifications:save', body),
     test: () => ipcRenderer.invoke('whatsappNotifications:test'),
   },
+  systemUpdates: {
+    status: () => ipcRenderer.invoke('systemUpdates:status'),
+    check: () => ipcRenderer.invoke('systemUpdates:check'),
+    apply: (body: any) => ipcRenderer.invoke('systemUpdates:apply', body),
+    log: () => ipcRenderer.invoke('systemUpdates:log'),
+  },
   // Event listeners for real-time data
   on: (channel: string, callback: (...args: any[]) => void) => {
     const subscription = (_event: any, ...args: any[]) => callback(...args);

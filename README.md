@@ -148,8 +148,13 @@ Uses Vitest and Testing Library. Tests live under `src/**/*.test.{ts,tsx}`. Main
 | `npm run start:web` | Run web server (after `npm run build:web`) |
 | `npm run preview`| Vite preview (web only)            |
 
-**Production (Linux, PM2):** After `npm run build:web`, from the project root run `pm2 start` (uses `ecosystem.config.js`) or `pm2 start ecosystem.config.cjs`. Set `DATA_DIR` and `PORT` in the env or edit `ecosystem.config.cjs`. Example: `DATA_DIR=$HOME/lt-idp-data pm2 start`.
 | `npm test`       | Run unit tests                     |
+| `scripts/update-lt-idp.sh` | Linux: pull `main`, build, restart PM2 |
+| `scripts/update-lt-idp.ps1` | Windows: pull `main`, build, restart scheduled task |
+
+**Production (Linux, PM2):** After `npm run build:web`, from the project root run `pm2 start` (uses `ecosystem.config.js`) or `pm2 start ecosystem.config.cjs`. Set `DATA_DIR` and `PORT` in the env or edit `ecosystem.config.cjs`. Example: `DATA_DIR=$HOME/lt-idp-data pm2 start`.
+
+**Updates:** admin UI **System updates**, or the update scripts above.
 
 ## License
 

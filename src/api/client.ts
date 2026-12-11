@@ -231,6 +231,24 @@ export const api = {
       isElectron ? Promise.reject(new Error('GNSS control is only available in web mode')) : request('POST', '/gnss/reset-trip-distance', {}),
   },
   system: { getClientId: () => (isElectron ? (window as any).electronAPI.system.getClientId() : request('GET', '/system/client-id')), setClientId: (id: string) => (isElectron ? (window as any).electronAPI.system.setClientId(id) : request('POST', '/system/client-id', { clientId: id })), getLocalIp: () => (isElectron ? (window as any).electronAPI.system.getLocalIp() : request('GET', '/system/local-ip')), getTimestampInterval: () => (isElectron ? (window as any).electronAPI.system.getTimestampInterval?.() : request('GET', '/system/timestamp-interval')), setTimestampInterval: (s: number) => (isElectron ? (window as any).electronAPI.system.setTimestampInterval?.(s) : request('POST', '/system/timestamp-interval', { seconds: s })), getLogDirectory: () => (isElectron ? (window as any).electronAPI.system.getLogDirectory?.() : request('GET', '/system/log-directory')), getCurrentLogFile: () => (isElectron ? (window as any).electronAPI.system.getCurrentLogFile?.() : request('GET', '/system/current-log-file')), getSystemInfo: () => (isElectron ? (window as any).electronAPI.system.getSystemInfo?.() : request('GET', '/system/info')) },
+  systemUpdates: {
+    status: () =>
+      isElectron
+        ? (window as any).electronAPI.systemUpdates.status()
+        : request('GET', '/system/update/status'),
+    check: () =>
+      isElectron
+        ? (window as any).electronAPI.systemUpdates.check()
+        : request('POST', '/system/update/check'),
+    apply: (body?: { branch?: string; skipNative?: boolean }) =>
+      isElectron
+        ? (window as any).electronAPI.systemUpdates.apply(body || {})
+        : request('POST', '/system/update/apply', body || {}),
+    log: () =>
+      isElectron
+        ? (window as any).electronAPI.systemUpdates.log()
+        : request('GET', '/system/update/log'),
+  },
   wifi: {
     status: () => (isElectron ? Promise.reject(new Error('Wi‑Fi control is only available in web mode')) : request('GET', '/wifi/status')),
     scan: (ifname?: string) =>

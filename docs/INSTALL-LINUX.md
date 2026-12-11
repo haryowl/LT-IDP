@@ -46,6 +46,22 @@ BRANCH=cursor/transform-expression-test-d410 ./scripts/deploy-linux.sh
 
 After deployment, open `http://YOUR_SERVER_IP:3001` in a browser.
 
+## Update an existing install
+
+**One command (recommended):**
+
+```bash
+cd /opt/lt-idp   # or your INSTALL_DIR
+chmod +x scripts/update-lt-idp.sh
+./scripts/update-lt-idp.sh
+```
+
+This pulls `main`, runs `npm install` + `npm run build:web`, and restarts PM2 (`lt-idp`).
+
+**Or from the UI (admin):** open **System updates** → **Check for updates** → **Update now**.
+
+Logs are written under `data/logs/update-*.log`.
+
 ---
 
 ## Manual install

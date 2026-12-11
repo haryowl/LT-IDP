@@ -22,6 +22,7 @@ import LogTerminal from './pages/LogTerminal';
 import Settings from './pages/Settings';
 import EmailNotifications from './pages/EmailNotifications';
 import WhatsAppNotifications from './pages/WhatsAppNotifications';
+import SystemUpdates from './pages/SystemUpdates';
 import PublicDashboard from './pages/PublicDashboard';
 
 function KlhGuard({ children }: { children: React.ReactNode }) {
@@ -103,6 +104,7 @@ function App() {
           <Route path="tmat" element={<KlhGuard><TmatConfig /></KlhGuard>} />
           <Route path="email-notifications" element={<AdminGuard><EmailNotifications /></AdminGuard>} />
           <Route path="whatsapp-notifications" element={<AdminGuard><WhatsAppNotifications /></AdminGuard>} />
+          <Route path="system-updates" element={<AdminGuard><SystemUpdates /></AdminGuard>} />
           <Route path="mqtt-broker" element={<MqttBroker />} />
           <Route path="log-terminal" element={<LogTerminal />} />
           <Route path="settings" element={<Settings />} />

@@ -9,6 +9,8 @@ Platform-focused guides (same repo):
 - **Windows:** [INSTALL-WINDOWS.md](INSTALL-WINDOWS.md) — also `scripts/deploy-windows.ps1`
 - **Linux Ubuntu:** [INSTALL-LINUX.md](INSTALL-LINUX.md) — also `scripts/deploy-linux.sh`
 
+**Updating an existing install:** use `scripts/update-lt-idp.sh` (Linux) or `scripts/update-lt-idp.ps1` (Windows), or the admin UI page **System updates**.
+
 For a quick overview of scripts and architecture, see the [README](../README.md) in the repository root.
 
 ---
