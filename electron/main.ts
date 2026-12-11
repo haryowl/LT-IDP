@@ -173,8 +173,10 @@ async function initializeServices() {
     }
   }, 30_000);
 
-  runScheduledDataRetention(dbService);
-  setInterval(() => runScheduledDataRetention(dbService), 6 * 60 * 60 * 1000);
+  void runScheduledDataRetention(dbService);
+  setInterval(() => {
+    void runScheduledDataRetention(dbService);
+  }, 6 * 60 * 60 * 1000);
 
   // Wire up data flow
   modbusService.on('data', (data: any) => {
@@ -655,8 +657,8 @@ function setupIpcHandlers() {
   });
 
   ipcMain.handle('data:retentionRun', async () => {
-    runScheduledDataRetention(dbService);
-    return { ok: true };
+    void runScheduledDataRetention(dbService);
+    return { ok: true, started: true };
   });
 
   // Publisher Configuration
