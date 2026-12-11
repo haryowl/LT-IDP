@@ -2,6 +2,10 @@ import type { DatabaseService } from './database';
 import { getLogger } from './logger';
 
 const DAY_MS = 86_400_000;
+/** Rows per DELETE so the event loop can serve HTTP between batches. */
+const HISTORICAL_BATCH = 5_000;
+/** Max batches per scheduled run (cap worst-case CPU). */
+const HISTORICAL_MAX_BATCHES = 200;
 
 function formatBytes(n: number): string {
   if (n < 1024) return `${n} B`;
@@ -9,20 +13,33 @@ function formatBytes(n: number): string {
   return `${(n / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function yieldEventLoop(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
 /**
  * Scheduled retention: optional max age for historical rows and exports, plus
  * routine app/sparing log cleanup, plus emergency pruning when the host volume
- * reports low free space. Safe to call on a timer; no-op when nothing matches.
+ * reports low free space.
+ *
+ * Historical deletes are batched and yield to the event loop so HTTP/WebSocket
+ * stay responsive on large field databases.
  */
-export function runScheduledDataRetention(db: DatabaseService): void {
+export async function runScheduledDataRetention(db: DatabaseService): Promise<void> {
   const log = getLogger();
   try {
     const retentionDays = parseInt(db.getSystemConfig('data:retentionDays') || '0', 10);
     if (retentionDays > 0) {
       const cutoff = Date.now() - retentionDays * DAY_MS;
-      const r = db.pruneHistoricalDataBeforeTimestamp(cutoff);
-      if (r.deleted > 0) {
-        log.info(`[data retention] Pruned ${r.deleted} historical row(s) older than ${retentionDays} day(s)`);
+      let total = 0;
+      for (let i = 0; i < HISTORICAL_MAX_BATCHES; i++) {
+        const r = db.pruneHistoricalDataBeforeTimestampBatch(cutoff, HISTORICAL_BATCH);
+        total += r.deleted;
+        if (r.deleted === 0) break;
+        await yieldEventLoop();
+      }
+      if (total > 0) {
+        log.info(`[data retention] Pruned ${total} historical row(s) older than ${retentionDays} day(s)`);
       }
     }
 
@@ -97,10 +114,16 @@ export function runScheduledDataRetention(db: DatabaseService): void {
     if (auto && summary.disk && summary.disk.freePercent <= threshold) {
       const keepDays = Math.max(1, parseInt(db.getSystemConfig('data:lowDiskEmergencyKeepDays') || '14', 10));
       const emerg = Date.now() - keepDays * DAY_MS;
-      const r2 = db.pruneHistoricalDataBeforeTimestamp(emerg);
-      if (r2.deleted > 0) {
+      let emergDeleted = 0;
+      for (let i = 0; i < HISTORICAL_MAX_BATCHES; i++) {
+        const r2 = db.pruneHistoricalDataBeforeTimestampBatch(emerg, HISTORICAL_BATCH);
+        emergDeleted += r2.deleted;
+        if (r2.deleted === 0) break;
+        await yieldEventLoop();
+      }
+      if (emergDeleted > 0) {
         log.warn(
-          `[data retention] Low disk (${summary.disk.freePercent.toFixed(1)}% free under ${summary.disk.path}): removed ${r2.deleted} historical row(s); keeping about the last ${keepDays} day(s)`
+          `[data retention] Low disk (${summary.disk.freePercent.toFixed(1)}% free under ${summary.disk.path}): removed ${emergDeleted} historical row(s); keeping about the last ${keepDays} day(s)`
         );
       }
       const lr = log.deleteRotatedLogFilesOlderThan(emerg);
