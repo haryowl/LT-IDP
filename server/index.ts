@@ -863,10 +863,13 @@ app.post('/api/data/prune-logs', authMiddleware, requireAdmin, (req, res) => {
   res.json(r);
 });
 
-app.post('/api/data/retention-run', authMiddleware, requireAdmin, (_req, res) => {
+app.post('/api/data/retention-run', authMiddleware, requireAdmin, async (_req, res) => {
   try {
-    runScheduledDataRetention(dbService);
-    res.json({ ok: true });
+    // Fire-and-forget: batched deletes can take a while; do not block the HTTP response.
+    void runScheduledDataRetention(dbService).catch((e: any) =>
+      logger.error('Manual retention-run failed:', errMsg(e))
+    );
+    res.json({ ok: true, started: true });
   } catch (e: any) {
     res.status(500).json({ error: errMsg(e) });
   }
