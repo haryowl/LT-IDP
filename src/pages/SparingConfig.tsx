@@ -664,7 +664,8 @@ const SparingConfig: React.FC = () => {
               />
               <Typography variant="body2" color="textSecondary" sx={{ ml: 4, mt: 0.5 }}>
                 After a long outage or app restart, failed queue items are re-opened automatically and missing
-                hours (last 7 days) are backfilled from local history when data exists. This toggle also
+                hours (last 7 days) are backfilled from local history when data exists. Queue sends also
+                write to Send Logs (success/fail + KLHK response). This toggle also
                 re-queues non-network failures during normal operation. While offline, retries are not consumed.
               </Typography>
             </Grid>
