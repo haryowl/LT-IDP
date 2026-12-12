@@ -187,4 +187,16 @@ describe('WhatsAppNotificationService connectivity + SPARING', () => {
     });
     expect(sent).toHaveLength(0);
   });
+
+  it('notifies when SPARING HTTP status is not 2xx', async () => {
+    await svc.notifySparingResponse({
+      sendType: 'hourly',
+      status: 'failed',
+      response: '{"status":false,"desc":"Bad Gateway","httpStatus":502}',
+      hourTimestamp: Date.UTC(2026, 11, 12, 5, 0, 0),
+    });
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toContain('HTTP 502');
+    expect(sent[0]).toContain('CLIENT-42');
+  });
 });

@@ -506,7 +506,13 @@ export class SparingService {
     url: string,
     method: string,
     body?: any,
-    opts?: { acceptText?: boolean; /** When true with acceptText, return body even for non-2xx (e.g. KLHK HTTP 400 JSON). */ returnErrorBody?: boolean }
+    opts?: {
+      acceptText?: boolean;
+      /** When true with acceptText, return body even for non-2xx (e.g. KLHK HTTP 400 JSON). */
+      returnErrorBody?: boolean;
+      /** When true, resolve `{ body, httpStatus }` instead of the raw body/JSON. */
+      includeHttpStatus?: boolean;
+    }
   ): Promise<any> {
     return new Promise((resolve, reject) => {
       const urlObj = new URL(url);
@@ -531,33 +537,37 @@ export class SparingService {
         timeout: 30000,
       };
 
+      const wrap = (payload: any, httpStatus: number) =>
+        opts?.includeHttpStatus ? { body: payload, httpStatus } : payload;
+
       const req = https.request(options, (res) => {
         let data = '';
+        const httpStatus = res.statusCode ?? 0;
 
         res.on('data', (chunk) => {
           data += chunk.toString();
         });
 
         res.on('end', () => {
-          const is2xx = !!res.statusCode && res.statusCode >= 200 && res.statusCode < 300;
+          const is2xx = httpStatus >= 200 && httpStatus < 300;
           if (!is2xx) {
             // Allow SPARING send path to parse KLHK JSON bodies on HTTP 400/422/etc.
             if (opts?.acceptText && opts?.returnErrorBody) {
-              resolve(data);
+              resolve(wrap(data, httpStatus));
               return;
             }
-            reject(new Error(`HTTP ${res.statusCode}: ${data}`));
+            reject(new Error(`HTTP ${httpStatus}: ${data}`));
             return;
           }
 
           if (opts?.acceptText) {
-            resolve(data);
+            resolve(wrap(data, httpStatus));
             return;
           }
 
           try {
             const parsed = JSON.parse(data);
-            resolve(parsed);
+            resolve(wrap(parsed, httpStatus));
           } catch {
             reject(new Error(`Invalid JSON response: ${data}`));
           }
@@ -598,7 +608,13 @@ export class SparingService {
       } catch {}
 
       // Capture body even on HTTP 400 so KLHK JSON {"status":false,"desc":...} is handled as API response
-      const raw = await this.httpRequest(endpoint, 'POST', payload, { acceptText: true, returnErrorBody: true });
+      const wrapped = await this.httpRequest(endpoint, 'POST', payload, {
+        acceptText: true,
+        returnErrorBody: true,
+        includeHttpStatus: true,
+      });
+      const httpStatus = Number(wrapped?.httpStatus) || 0;
+      const raw = wrapped?.body;
       let responseData: any;
       try {
         responseData = JSON.parse(raw);
@@ -608,29 +624,46 @@ export class SparingService {
 
       // Log original response body
       const rawPreview = typeof raw === 'string' ? raw.substring(0, 2000) : String(raw);
-      getLogger().info(`📥 RAW Response Body: ${rawPreview}${(typeof raw === 'string' && raw.length > 2000) ? '... (truncated)' : ''}`);
+      getLogger().info(
+        `📥 HTTP ${httpStatus} RAW Response Body: ${rawPreview}${
+          typeof raw === 'string' && raw.length > 2000 ? '... (truncated)' : ''
+        }`
+      );
       getLogger().info(`📥 Parsed Response:`, responseData);
       try {
-        fileLogger.writeToFile(`[SPARING] RAW Response: ${rawPreview}${(typeof raw === 'string' && raw.length > 2000) ? '... (truncated)' : ''}\n`);
+        fileLogger.writeToFile(
+          `[SPARING] HTTP ${httpStatus} RAW Response: ${rawPreview}${
+            typeof raw === 'string' && raw.length > 2000 ? '... (truncated)' : ''
+          }\n`
+        );
       } catch {}
 
       const desc =
         responseData?.desc != null ? String(responseData.desc) : typeof raw === 'string' ? raw : null;
       let status = Boolean(responseData?.status);
+      const alreadyAccepted = !Boolean(responseData?.status) && isSparingAlreadyAcceptedResponse(desc);
 
       // KLHK often returns status:false + "duplikasi / sudah terkirim" when the payload
       // was already stored. Treat as success so queue/scheduler do not resend forever.
-      if (!status && isSparingAlreadyAcceptedResponse(desc)) {
+      if (!status && alreadyAccepted) {
         getLogger().info(
           `ℹ️  SPARING reports data already stored (treating as success, will not retry): ${desc}`
         );
         status = true;
       }
 
+      // Non-2xx HTTP (e.g. 401/500/502) is never a quiet success unless KLHK duplicate text.
+      const httpOk = httpStatus >= 200 && httpStatus < 300;
+      if (!httpOk && !alreadyAccepted) {
+        status = false;
+        getLogger().warn(`⚠️ SPARING HTTP ${httpStatus} (treating as failed unless duplicate acceptance)`);
+      }
+
       return {
         status,
         desc,
-        alreadyAccepted: !Boolean(responseData?.status) && isSparingAlreadyAcceptedResponse(desc),
+        alreadyAccepted,
+        httpStatus,
       };
     } catch (error: any) {
       getLogger().error(`❌ Send failed:`, error.message);

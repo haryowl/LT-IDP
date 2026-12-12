@@ -2,7 +2,10 @@ import dns from 'dns/promises';
 import type { DatabaseService } from './database';
 import type { AdvancedRuleEvent, ThresholdPublishRule, ThresholdTriggerContext } from '../types';
 import { getLogger } from './logger';
-import { isSparingNormalQuietResponse } from './sparingResponsePolicy';
+import {
+  extractSparingHttpStatus,
+  isSparingNormalQuietResponse,
+} from './sparingResponsePolicy';
 
 const DEFAULT_BASE = 'https://jogja.wablas.com';
 const MAX_MESSAGE_LEN = 1024;
@@ -78,6 +81,7 @@ export function buildSparingAnomalyMessage(opts: {
   status: string;
   response: string;
   hourTimestamp?: number | null;
+  httpStatus?: number | null;
   maxLen?: number;
 }): string {
   const client = opts.clientId?.trim() || '(not set)';
@@ -87,8 +91,11 @@ export function buildSparingAnomalyMessage(opts: {
     `Send type: ${opts.sendType}`,
     `Result: ${opts.status}`,
   ];
+  if (opts.httpStatus != null && Number.isFinite(opts.httpStatus)) {
+    header.push(`HTTP: ${opts.httpStatus}`);
+  }
   if (opts.hourTimestamp) {
-    header.push(`Slot: ${new Date(opts.hourTimestamp).toLocaleString()}`);
+    header.push(`Data period: ${new Date(opts.hourTimestamp).toLocaleString()}`);
   }
   header.push(`Time: ${new Date().toLocaleString()}`);
   header.push('Full response:');
@@ -306,23 +313,39 @@ export class WhatsAppNotificationService {
     try {
       const s = this.db.getWhatsAppNotificationSettings();
       if (!s.enabled || !s.notifySparingResponse) return;
-      // Quiet: normal KLHK success or duplicate/already-sent acceptance text.
-      if (info.status === 'success' && (!info.response || isSparingNormalQuietResponse(info.response))) {
+
+      const httpStatus = extractSparingHttpStatus(info.response);
+      const httpBad = httpStatus != null && (httpStatus < 200 || httpStatus >= 300);
+
+      // Quiet: normal KLHK success (HTTP 2xx + status true) or duplicate/already-sent acceptance.
+      // Non-2xx HTTP always alerts unless the body is a known duplicate acceptance.
+      if (!httpBad) {
+        if (info.status === 'success' && (!info.response || isSparingNormalQuietResponse(info.response))) {
+          return;
+        }
+        if (isSparingNormalQuietResponse(info.response)) return;
+      } else if (isSparingNormalQuietResponse(info.response)) {
+        // e.g. HTTP 400 + "duplikasi / sudah terkirim"
         return;
       }
-      if (isSparingNormalQuietResponse(info.response)) return;
+
       if (this.inCooldown(s.lastSparingResponseSentAt, s.cooldownMinutes)) return;
 
       const text = buildSparingAnomalyMessage({
         clientId: this.db.getClientId(),
         sendType: info.sendType,
-        status: info.status,
+        status: httpBad ? `failed (HTTP ${httpStatus})` : info.status,
         response: info.response,
         hourTimestamp: info.hourTimestamp,
+        httpStatus,
       });
       await this.sendMessage(text);
       this.db.setWhatsAppLastSent('sparing', Date.now());
-      getLogger().warn('[whatsapp] SPARING anomaly alert sent');
+      getLogger().warn(
+        httpBad
+          ? `[whatsapp] SPARING HTTP ${httpStatus} alert sent`
+          : '[whatsapp] SPARING anomaly alert sent'
+      );
     } catch (e: any) {
       getLogger().error('WhatsApp SPARING response notify failed:', e?.message || e);
     }

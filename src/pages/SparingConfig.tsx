@@ -70,6 +70,21 @@ interface SparingLog {
   timestamp: number;
 }
 
+/** Human-readable data window that was sent (hour or 2-min slot), not the send time. */
+function formatSparingDataPeriod(sendType: string, hourTimestamp?: number | null): string {
+  if (hourTimestamp == null || !Number.isFinite(Number(hourTimestamp))) return '—';
+  const start = new Date(Number(hourTimestamp));
+  if (sendType === '2min') {
+    const end = new Date(Number(hourTimestamp) + 2 * 60 * 1000);
+    return `${start.toLocaleString()} → ${end.toLocaleTimeString()}`;
+  }
+  if (sendType === 'hourly') {
+    const end = new Date(Number(hourTimestamp) + 60 * 60 * 1000);
+    return `${start.toLocaleString()} → ${end.toLocaleTimeString()}`;
+  }
+  return start.toLocaleString();
+}
+
 const SparingConfig: React.FC = () => {
   const [tabValue, setTabValue] = useState(0);
   const [config, setConfig] = useState<SparingConfig | null>(null);
@@ -820,7 +835,9 @@ const SparingConfig: React.FC = () => {
             </Box>
           </Box>
           <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
-            Log file includes send_type, hour_timestamp, records_count, status, response, duration_ms, timestamp, json payload, and token. One JSON object per line.
+            <strong>Timestamp</strong> = when LT-IDP sent. <strong>Data period</strong> = the hour / 2‑min
+            window of measurement data. Log file also includes send_type, hour_timestamp, records_count,
+            status, response (with httpStatus when available), duration_ms, json payload, and token.
           </Typography>
 
           <TableContainer>
@@ -828,6 +845,7 @@ const SparingConfig: React.FC = () => {
               <TableHead>
                 <TableRow>
                   <TableCell>Timestamp</TableCell>
+                  <TableCell>Data period</TableCell>
                   <TableCell>Type</TableCell>
                   <TableCell>Records</TableCell>
                   <TableCell>Status</TableCell>
@@ -840,6 +858,11 @@ const SparingConfig: React.FC = () => {
                   <TableRow key={log.id}>
                     <TableCell>
                       {new Date(log.timestamp).toLocaleString()}
+                    </TableCell>
+                    <TableCell>
+                      <Typography variant="body2" sx={{ whiteSpace: 'nowrap' }}>
+                        {formatSparingDataPeriod(log.sendType, log.hourTimestamp)}
+                      </Typography>
                     </TableCell>
                     <TableCell>{log.sendType}</TableCell>
                     <TableCell>{log.recordsCount}</TableCell>
@@ -864,7 +887,7 @@ const SparingConfig: React.FC = () => {
                 ))}
                 {logs.length === 0 && (
                   <TableRow>
-                    <TableCell colSpan={6} align="center">
+                    <TableCell colSpan={7} align="center">
                       No logs found
                     </TableCell>
                   </TableRow>
