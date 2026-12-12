@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  extractSparingHttpStatus,
   isSparingAlreadyAcceptedResponse,
   isSparingNormalQuietResponse,
 } from './sparingResponsePolicy';
@@ -62,5 +63,43 @@ describe('isSparingNormalQuietResponse', () => {
     expect(isSparingNormalQuietResponse('ECONNREFUSED')).toBe(false);
     expect(isSparingNormalQuietResponse(null)).toBe(false);
     expect(isSparingNormalQuietResponse('')).toBe(false);
+  });
+
+  it('does not quiet non-2xx HTTP even if body has status:true', () => {
+    expect(
+      isSparingNormalQuietResponse('{"status":true,"desc":null,"httpStatus":500}')
+    ).toBe(false);
+    expect(
+      isSparingNormalQuietResponse('{"status":false,"desc":"Gateway error","httpStatus":502}')
+    ).toBe(false);
+  });
+
+  it('still quiets duplicate acceptance on HTTP 400', () => {
+    expect(
+      isSparingNormalQuietResponse(
+        JSON.stringify({
+          status: false,
+          httpStatus: 400,
+          desc: 'Seluruh data yang dikirim gagal disimpan dikarenakan terdapat duplikasi data atau data sudah terkirim.',
+        })
+      )
+    ).toBe(true);
+  });
+});
+
+describe('extractSparingHttpStatus', () => {
+  it('reads httpStatus from JSON logs', () => {
+    expect(extractSparingHttpStatus('{"status":true,"httpStatus":200}')).toBe(200);
+    expect(extractSparingHttpStatus('{"httpStatus":502}')).toBe(502);
+  });
+
+  it('parses HTTP code from error text', () => {
+    expect(extractSparingHttpStatus('Send failed: HTTP 500: Internal Server Error')).toBe(500);
+    expect(extractSparingHttpStatus('HTTP 401: Unauthorized')).toBe(401);
+  });
+
+  it('returns null when unknown', () => {
+    expect(extractSparingHttpStatus('{"status":true}')).toBeNull();
+    expect(extractSparingHttpStatus(null)).toBeNull();
   });
 });

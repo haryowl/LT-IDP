@@ -229,7 +229,7 @@ const WhatsAppNotifications: React.FC = () => {
               onChange={(e) => setForm((f) => ({ ...f, notifySparingResponse: e.target.checked }))}
             />
           }
-          label='SPARING / KLHK unexpected response (not normal success or "duplikasi / sudah terkirim")'
+          label='SPARING / KLHK unexpected response (non-HTTP-200, status:false, auth/errors — not normal success or "duplikasi / sudah terkirim")'
         />
         <Grid container spacing={2} sx={{ mt: 1 }}>
           <Grid item xs={12} sm={4}>
