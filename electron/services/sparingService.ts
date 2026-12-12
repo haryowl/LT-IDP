@@ -1088,6 +1088,48 @@ export class SparingService {
     return SEND_HOURLY_URL;
   }
 
+  private queueSendType(item: any): 'hourly' | '2min' | 'testing' {
+    const t = String(item?.send_type || 'hourly');
+    if (t === '2min' || t === 'testing') return t;
+    return 'hourly';
+  }
+
+  /**
+   * Persist a Send Logs row for queue-driven sends. The direct hourly/2-min
+   * paths already call logSend; queue retries previously did not — so UI showed
+   * SENT queue rows with no matching Send Log (e.g. backfill after outage).
+   */
+  private logQueueSend(
+    item: any,
+    status: 'success' | 'failed',
+    response: string,
+    durationMs: number
+  ): void {
+    const sendType = this.queueSendType(item);
+    const recordsCount = Number(item?.records_count) || 0;
+    const hourTs = item?.hour_timestamp != null ? Number(item.hour_timestamp) : null;
+    this.logSend(sendType, hourTs, recordsCount, status, response, durationMs);
+    try {
+      this.writeSparingLogEntry({
+        send_type: sendType,
+        hour_timestamp: hourTs,
+        records_count: recordsCount,
+        status,
+        response,
+        duration_ms: durationMs,
+        timestamp: Date.now(),
+        json: {
+          source: 'queue',
+          queueId: item?.id,
+          priorError: item?.error_message || null,
+        },
+        token: typeof item?.payload === 'string' ? item.payload : '',
+      });
+    } catch {
+      /* file log is best-effort */
+    }
+  }
+
   private async sendOneQueueItem(
     item: any,
     options?: { force?: boolean }
@@ -1100,10 +1142,11 @@ export class SparingService {
 
     // Another path may already have delivered this slot (e.g. main send after older queue row)
     if (!force && this.hasAlreadySent(item.send_type, item.hour_timestamp)) {
+      const now = Date.now();
       this.db
         .getDb()
         .prepare(`UPDATE sparing_queue SET status = 'sent', sent_at = ?, error_message = NULL WHERE id = ?`)
-        .run(Date.now(), item.id);
+        .run(now, item.id);
       this.db
         .getDb()
         .prepare(
@@ -1111,6 +1154,15 @@ export class SparingService {
            WHERE send_type = ? AND hour_timestamp = ? AND id != ? AND status IN ('pending', 'failed', 'sending')`
         )
         .run(item.send_type, item.hour_timestamp, item.id);
+      const skipMsg = JSON.stringify({
+        status: true,
+        desc: 'Skipped queue send: this hour/slot was already marked sent (no new KLHK call)',
+        queueId: item.id,
+      });
+      // Only add a Send Log if none exists yet for this slot, so users can still audit the queue close-out.
+      if (!this.hasSuccessLog(item.send_type, item.hour_timestamp)) {
+        this.logQueueSend(item, 'success', skipMsg, Date.now() - startTime);
+      }
       getLogger().info(`⏭️  Queue item ${item.id}: slot already sent — marked sent without resending`);
       return { success: true };
     }
@@ -1120,10 +1172,15 @@ export class SparingService {
 
       const response = await this.sendToSparing(this.getQueueEndpoint(item.send_type), item.payload);
       const durationMs = Date.now() - startTime;
-      this.recordSparingApiResponse(JSON.stringify(response), durationMs, Boolean(response.status));
+      const responseText = JSON.stringify(response);
 
       if (response.status) {
-        this.db.getDb().prepare('UPDATE sparing_queue SET status = ?, sent_at = ? WHERE id = ?').run('sent', Date.now(), item.id);
+        this.db
+          .getDb()
+          .prepare(
+            'UPDATE sparing_queue SET status = ?, sent_at = ?, error_message = NULL, last_attempt_at = ? WHERE id = ?'
+          )
+          .run('sent', Date.now(), Date.now(), item.id);
         this.markSlotSent(item.send_type, item.hour_timestamp);
         // Drop any duplicate pending/failed rows for the same slot after success
         this.db
@@ -1133,6 +1190,8 @@ export class SparingService {
              WHERE send_type = ? AND hour_timestamp = ? AND id != ? AND status IN ('pending', 'failed', 'sending')`
           )
           .run(item.send_type, item.hour_timestamp, item.id);
+        // logSend (via logQueueSend) also records transmission telemetry
+        this.logQueueSend(item, 'success', responseText, durationMs);
         getLogger().info(
           response.alreadyAccepted
             ? `✅ Queue item ${item.id} already on KLHK (idempotent success)`
@@ -1149,16 +1208,23 @@ export class SparingService {
       if (isSparingAlreadyAcceptedResponse(error.message)) {
         this.db
           .getDb()
-          .prepare('UPDATE sparing_queue SET status = ?, sent_at = ?, error_message = NULL WHERE id = ?')
-          .run('sent', Date.now(), item.id);
+          .prepare(
+            'UPDATE sparing_queue SET status = ?, sent_at = ?, error_message = NULL, last_attempt_at = ? WHERE id = ?'
+          )
+          .run('sent', Date.now(), Date.now(), item.id);
         this.markSlotSent(item.send_type, item.hour_timestamp);
         this.markOpenQueueItemsSent(item.send_type, item.hour_timestamp);
-        this.recordSparingApiResponse(error.message || String(error), durationMs, true);
+        const accepted = JSON.stringify({
+          status: true,
+          desc: error.message || 'Already accepted by KLHK',
+          alreadyAccepted: true,
+        });
+        this.logQueueSend(item, 'success', accepted, durationMs);
         getLogger().info(`✅ Queue item ${item.id} already on KLHK (idempotent success from error text)`);
         return { success: true };
       }
 
-      this.recordSparingApiResponse(error.message || String(error), durationMs, false);
+      this.logQueueSend(item, 'failed', error.message || String(error), durationMs);
       const newRetryCount = item.retry_count + 1;
       const newStatus = force ? 'failed' : newRetryCount >= maxAttempts ? 'failed' : 'pending';
 
@@ -1177,6 +1243,18 @@ export class SparingService {
 
       return { success: false, error: error.message };
     }
+  }
+
+  private hasSuccessLog(sendType: string, hourTimestamp: number): boolean {
+    const logOk = this.db
+      .getDb()
+      .prepare(
+        `SELECT 1 as ok FROM sparing_logs
+         WHERE send_type = ? AND hour_timestamp = ? AND status = 'success'
+         LIMIT 1`
+      )
+      .get(sendType, hourTimestamp) as { ok?: number } | undefined;
+    return Boolean(logOk);
   }
 
   async processQueue(): Promise<void> {
