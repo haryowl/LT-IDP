@@ -121,9 +121,11 @@ Tested path: **Ubuntu** (or similar Debian-based). Install as a user that can us
 
 ### Step 1 — Install system packages
 
+(The one-command deploy script also installs these; run this first if you install Node manually.)
+
 ```bash
 sudo apt update
-sudo apt install -y git curl build-essential python3 python3-setuptools liblzma-dev
+sudo apt install -y git curl build-essential python3 python3-setuptools make g++ pkg-config liblzma-dev
 ```
 
 ### Step 2 — Install Node.js 20 or 22 LTS
@@ -218,8 +220,10 @@ git pull --ff-only origin main
 npm.cmd install --include=dev --no-audit --no-fund
 npm.cmd run build:web
 
-# Restart service
-Get-Process node -ErrorAction SilentlyContinue | Stop-Process -Force
+# Restart only the LT-IDP node process (prefer this over killing every node.exe)
+Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" |
+  Where-Object { $_.CommandLine -like '*dist-server*server*index.js*' } |
+  ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 Start-ScheduledTask -TaskName "LT-IDP Web"
 ```
 
@@ -257,21 +261,27 @@ Use this on a PC/server that **already** has LT-IDP (usually `/opt/lt-idp`).
 ```bash
 cd /opt/lt-idp   # or your real INSTALL_DIR
 
+# Use the same DATA_DIR as deploy (default: $HOME/lt-idp-data).
+# Without this, the script falls back to /opt/lt-idp/data for locks/logs.
+export DATA_DIR="${DATA_DIR:-$HOME/lt-idp-data}"
+
 # Clear a stuck lock (safe if no update is running)
-rm -f data/update.lock
-rm -f "$HOME/lt-idp-data/update.lock" 2>/dev/null || true
+rm -f "$DATA_DIR/update.lock"
+rm -f data/update.lock 2>/dev/null || true
 
 chmod +x scripts/update-lt-idp.sh
-./scripts/update-lt-idp.sh
+DATA_DIR="$DATA_DIR" ./scripts/update-lt-idp.sh
 ```
 
 If the script is missing or fails (for example old `vite: not found`), run:
 
 ```bash
 cd /opt/lt-idp
+export DATA_DIR="${DATA_DIR:-$HOME/lt-idp-data}"
 git fetch origin
 git checkout main
 git pull --ff-only origin main
+unset NODE_ENV
 npm install --include=dev --no-audit --no-fund
 npm run build:web
 pm2 restart lt-idp
@@ -286,7 +296,7 @@ pm2 save
 4. Wait 1–3 minutes.  
 5. Hard-refresh: **Ctrl+Shift+R**.
 
-Logs: `/opt/lt-idp/data/logs/update-*.log` (or under your `DATA_DIR`).
+Logs: `$DATA_DIR/logs/update-*.log` (default `$HOME/lt-idp-data/logs/`; UI updates always use the running app’s `DATA_DIR`).
 
 ### Step — Verify
 
@@ -294,6 +304,7 @@ Logs: `/opt/lt-idp/data/logs/update-*.log` (or under your `DATA_DIR`).
 cd /opt/lt-idp
 git rev-parse --short HEAD
 pm2 status
+curl -m 5 -I http://127.0.0.1:3001
 ```
 
 Browser: grouped sidebar + **System updates** menu should be present.
@@ -305,7 +316,7 @@ Browser: grouped sidebar + **System updates** menu should be present.
 | Goal | Windows | Linux |
 |------|---------|--------|
 | New install | `deploy-windows.ps1 -EnableAutostart` | `./scripts/deploy-linux.sh` |
-| Update | `.\scripts\update-lt-idp.ps1` | `./scripts/update-lt-idp.sh` |
+| Update | `.\scripts\update-lt-idp.ps1 -DataDir "$env:ProgramData\LT-IDP\data"` | `DATA_DIR=$HOME/lt-idp-data ./scripts/update-lt-idp.sh` |
 | Install folder (default) | `%USERPROFILE%\LT-IDP` | `/opt/lt-idp` |
 | Data folder (default) | `%ProgramData%\LT-IDP\data` | `$HOME/lt-idp-data` |
 | Restart | `Start-ScheduledTask -TaskName "LT-IDP Web"` | `pm2 restart lt-idp` |
@@ -401,12 +412,13 @@ Start-ScheduledTask -TaskName "LT-IDP Web"
 
 ---
 
-## What “last 2 weeks of updates” includes (on `main`)
+## What current `main` includes (install / update related)
 
 Pulling current `main` brings (among others):
 
-- Publisher offline / scheduled catch-up fixes  
-- WhatsApp connectivity + SPARING/KLHK alert improvements  
-- **System updates** page + `update-lt-idp` scripts  
+- **System updates** page + `update-lt-idp` scripts (Linux/Windows)  
+- Updater hardening: `vite` / `--include=dev`, `.npmrc` retries, clean reinstall on corrupt `node_modules`  
 - Grouped collapsible sidebar  
-- Linux/Windows updater fixes (`vite` install, Windows UI launch/logs)
+- Startup fixes: HTTP listen before long work; SQLite `busy_timeout`; batched data retention  
+- SPARING: queue deliveries write Send Logs; **Data period** column; WhatsApp on non‑HTTP‑200 / anomalous KLHK responses  
+- WhatsApp connectivity recovery + SPARING/KLHK alert improvements
