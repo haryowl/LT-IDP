@@ -246,6 +246,10 @@ async function initializeServices() {
   });
 
   dataMapperService.on('dataMapped', (data: any) => {
+    // Always refresh publisher template caches so Store History OFF mappings (e.g. klhk /
+    // SPARING response raw) appear in custom batch payloads on the next datetime tick.
+    mqttPublisherService.cacheRealtimeData(data);
+    httpClientService.cacheRealtimeData(data);
     thresholdPublishService.onMappedData(data);
   });
 

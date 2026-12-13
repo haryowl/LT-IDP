@@ -44,6 +44,8 @@ interface HttpLikeConfig {
 
 export class HttpClientService extends EventEmitter {
   private connections: Map<string, HttpClientConnection> = new Map();
+  /** Latest sample per mapping id per publisher (for custom templates that iterate `batch`). */
+  private mappingCache: Map<string, Map<string, RealtimeData>> = new Map();
 
   private resolvePublisher(publisherId: string): Publisher | undefined {
     const connection = this.connections.get(publisherId);
@@ -55,12 +57,44 @@ export class HttpClientService extends EventEmitter {
     super();
   }
 
+  /** Keep live-only mappings (Store History OFF) available for custom batch templates. */
+  cacheRealtimeData(data: RealtimeData): void {
+    if (!data?.mappingId) return;
+    for (const [publisherId, connection] of this.connections.entries()) {
+      const publisher = connection.publisher;
+      if (publisher.mappingIds.length > 0 && !publisher.mappingIds.includes(data.mappingId)) {
+        continue;
+      }
+      if (!this.mappingCache.has(publisherId)) {
+        this.mappingCache.set(publisherId, new Map());
+      }
+      this.mappingCache.get(publisherId)!.set(data.mappingId, data);
+    }
+  }
+
   private buildTemplateContext(
     publisher: Publisher,
     data: RealtimeData | null,
-    batch: RealtimeData[] = []
+    batch: RealtimeData[] = [],
+    publisherId?: string
   ): Record<string, any> {
     const clientId = this.db.getClientId();
+    const mappingMap = new Map<string, RealtimeData>();
+    if (publisherId) {
+      const cache = this.mappingCache.get(publisherId);
+      if (cache) {
+        for (const item of cache.values()) {
+          mappingMap.set(item.mappingId, item);
+        }
+      }
+    }
+    for (const item of batch) {
+      mappingMap.set(item.mappingId, item);
+    }
+    if (data) {
+      mappingMap.set(data.mappingId, data);
+    }
+    const combinedBatch = Array.from(mappingMap.values());
     return {
       clientId,
       mappingId: data?.mappingId ?? '',
@@ -71,7 +105,7 @@ export class HttpClientService extends EventEmitter {
       quality: data?.quality ?? '',
       timestamp: data?.timestamp ?? Date.now(),
       data,
-      batch,
+      batch: combinedBatch,
       publisher,
       JSON,
       Math,
@@ -310,7 +344,12 @@ export class HttpClientService extends EventEmitter {
       return;
     }
 
-    const payload = this.formatPayload(publisher, data);
+    if (!this.mappingCache.has(publisherId)) {
+      this.mappingCache.set(publisherId, new Map());
+    }
+    this.mappingCache.get(publisherId)!.set(data.mappingId, data);
+
+    const payload = this.formatPayload(publisher, data, publisherId);
     console.log(`   📝 [HTTP PUBLISHER] "${publisher.name}" formatted payload (mode: ${publisher.mode})`);
     
     // Log the actual JSON payload being sent
@@ -516,7 +555,7 @@ export class HttpClientService extends EventEmitter {
         let sentThisPass = 0;
         for (const item of pendingItems) {
           try {
-            const payload = this.formatPayload(publisher, item.data);
+            const payload = this.formatPayload(publisher, item.data, publisherId);
             await this.sendRequest(connection, payload);
             // Delete immediately — original pending snapshot never had status 'sent'
             this.db.deleteBufferItem(item.id);
@@ -593,9 +632,9 @@ export class HttpClientService extends EventEmitter {
     void this.performScheduledPublish(publisherId);
   }
 
-  private formatPayload(publisher: Publisher, data: RealtimeData): any {
+  private formatPayload(publisher: Publisher, data: RealtimeData, publisherId?: string): any {
     if (publisher.jsonFormat === 'custom' && publisher.customJsonTemplate) {
-      const context = this.buildTemplateContext(publisher, data, [data]);
+      const context = this.buildTemplateContext(publisher, data, [data], publisherId);
       try {
         return this.renderTemplate(publisher.customJsonTemplate, context);
       } catch (error) {

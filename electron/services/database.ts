@@ -1479,8 +1479,9 @@ export class DatabaseService {
 
   /**
    * One-time: turn off store_history for SPARING response desc/raw on existing loggers.
-   * Live values still emit in realtime; history of large identical API strings previously
-   * grew scada.db to tens of GB when written on every Modbus poll.
+   * Live values still emit via dataMapped (and DataMapper notifies publishers for live-only
+   * mappings); history of large identical API strings previously grew scada.db to tens of GB
+   * when written on every Modbus poll.
    */
   private migrateDisableBulkySystemHistory(): void {
     try {
