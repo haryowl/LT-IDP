@@ -1,10 +1,11 @@
 import mqtt, { MqttClient } from 'mqtt';
-import type { Publisher, RealtimeData, ParameterMapping } from '../types';
+import type { Publisher, RealtimeData } from '../types';
 import type { DatabaseService } from './database';
 import { EventEmitter } from 'events';
 import fs from 'fs';
 import { getLogger } from './logger';
-import { getTransmissionTelemetry, SYSTEM_TELEMETRY_SOURCE_IDS } from './transmissionTelemetry';
+import { getTransmissionTelemetry } from './transmissionTelemetry';
+import { enrichBatchWithLiveSystem } from './publisherLiveSystemEnrich';
 import {
   MAX_PENDING_QUEUE_ITEMS,
   QUEUE_DRAIN_INTERVAL_MS,
@@ -481,9 +482,19 @@ export class MqttPublisherService extends EventEmitter {
     cache.set(data.mappingId, data);
     log.info(`   💾 [MQTT PUBLISHER] "${publisher.name}" cached mapping: ${data.mappingName} (cache now has ${cache.size} mappings)`);
 
-    // For custom templates, include buffer data so all mappings are available
-    // Create a combined batch: existing buffer + new data
-    const combinedBatch = [...connection.buffer, data];
+    // Merge cache + buffer + current sample, then re-inject live SPARING fields (klhk).
+    // Live-only mappings only emit dataStored once per distinct value; without enrich,
+    // later datetime ticks would send datetime alone.
+    const mappingsList = this.db.getParameterMappings();
+    const effectiveMappingIds =
+      publisher.mappingIds.length > 0 ? publisher.mappingIds : mappingsList.map((m) => m.id);
+    const combinedBatch = enrichBatchWithLiveSystem(
+      [...cache.values(), ...connection.buffer, data],
+      mappingsList,
+      effectiveMappingIds,
+      Date.now(),
+      { includeTimestamp: true, includeSparingResponse: true }
+    );
     const payload = this.formatPayload(publisher, data, combinedBatch, publisherId);
     log.info(`   📝 [MQTT PUBLISHER] "${publisher.name}" formatted payload (mode: ${publisher.mode})`);
     
@@ -905,10 +916,12 @@ export class MqttPublisherService extends EventEmitter {
         effectiveMappingIds,
         { windowOnly }
       );
-      // Live system fields only on on-time ticks — not when replaying a missed window.
-      if (!windowOnly) {
-        batch = this.enrichScheduledBatchWithLiveSystem(batch, mappingsList, effectiveMappingIds, bucketTs);
-      }
+      // Always inject live SPARING response fields (Store History OFF → absent from DB).
+      // Keep historical datetime on catch-up windows; refresh timestamp only on on-time ticks.
+      batch = enrichBatchWithLiveSystem(batch, mappingsList, effectiveMappingIds, bucketTs, {
+        includeTimestamp: !windowOnly,
+        includeSparingResponse: true,
+      });
 
       if (batch.length === 0) {
         log.info(
@@ -925,12 +938,12 @@ export class MqttPublisherService extends EventEmitter {
 
       // Scheduled ticks always publish the full mapping set for this interval.
       // Simple format previously sent only the last row, which looked like an empty/incomplete payload.
-      // Never merge the live mapping cache into scheduled payloads (that mixed "now" into pending windows).
+      // Live SPARING fields were already injected above; pass publisherId for template cache merge.
       let payload: string;
       if (publisher.jsonFormat === 'custom' && publisher.customJsonTemplate) {
-        payload = this.formatPayload(publisher, batch[batch.length - 1], batch, undefined);
+        payload = this.formatPayload(publisher, batch[batch.length - 1], batch, publisherId);
       } else if (batch.length === 1) {
-        payload = this.formatPayload(publisher, batch[0], batch, undefined);
+        payload = this.formatPayload(publisher, batch[0], batch, publisherId);
       } else {
         const clientId = this.db.getClientId();
         payload = JSON.stringify({
@@ -1037,77 +1050,6 @@ export class MqttPublisherService extends EventEmitter {
         this.syncDeliveryTimers(publisherId);
       }
     }
-  }
-
-  /**
-   * When Store History is off (or pruned) for system mappings like datetime/klhk,
-   * scheduled ticks would otherwise publish incomplete/stale payloads. Prefer live values.
-   */
-  private enrichScheduledBatchWithLiveSystem(
-    batch: RealtimeData[],
-    mappingsList: ParameterMapping[],
-    effectiveMappingIds: string[],
-    bucketTs: number
-  ): RealtimeData[] {
-    const byId = new Map(batch.map((b) => [b.mappingId, b]));
-    const tel = getTransmissionTelemetry();
-    const mappingById = new Map(mappingsList.map((m) => [m.id, m]));
-
-    for (const mid of effectiveMappingIds) {
-      const m = mappingById.get(mid);
-      if (!m || m.sourceType !== 'system') continue;
-      const sourceId = m.sourceDeviceId || 'system-timestamp';
-      let value: unknown;
-      let forceLive = false;
-      if (sourceId === 'system-timestamp') {
-        value = this.formatSystemTimestampValue(m, Date.now());
-        forceLive = true;
-      } else if (sourceId === SYSTEM_TELEMETRY_SOURCE_IDS.SPARING_RESPONSE_RAW) {
-        if (!tel.hasSparingResponse()) continue;
-        value = tel.getSparingResponseRaw() ?? '';
-        forceLive = true;
-      } else if (sourceId === SYSTEM_TELEMETRY_SOURCE_IDS.SPARING_RESPONSE_DESC) {
-        if (!tel.hasSparingResponse()) continue;
-        value = tel.getSparingResponseDesc() ?? '';
-        forceLive = true;
-      } else if (sourceId === SYSTEM_TELEMETRY_SOURCE_IDS.SPARING_RESPONSE_STATUS) {
-        const st = tel.getSparingResponseStatus();
-        if (st == null) continue;
-        value = st ? 1 : 0;
-        forceLive = true;
-      } else if (byId.has(mid)) {
-        continue;
-      } else {
-        continue;
-      }
-      if (!forceLive && byId.has(mid)) continue;
-      byId.set(mid, {
-        mappingId: mid,
-        mappingName: m.mappedName,
-        parameterId: m.parameterId,
-        value,
-        unit: m.unit,
-        timestamp: bucketTs,
-        quality: 'good',
-      });
-    }
-
-    return Array.from(byId.values()).sort((a, b) => a.mappingName.localeCompare(b.mappingName));
-  }
-
-  private formatSystemTimestampValue(mapping: ParameterMapping, epochMs: number): string {
-    const tz = mapping.outputTimezone || 'UTC+0';
-    const m = tz.match(/UTC([+-])(\d{1,2})(?::?(\d{2}))?/i);
-    let offsetMin = 0;
-    if (m) {
-      offsetMin = (m[1] === '-' ? -1 : 1) * (parseInt(m[2], 10) * 60 + parseInt(m[3] || '0', 10));
-    }
-    const d = new Date(epochMs + offsetMin * 60_000);
-    const pad = (n: number) => String(n).padStart(2, '0');
-    const sign = offsetMin >= 0 ? '+' : '-';
-    const abs = Math.abs(offsetMin);
-    const off = `${sign}${pad(Math.floor(abs / 60))}:${pad(abs % 60)}`;
-    return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}T${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}${off}`;
   }
 
   /**

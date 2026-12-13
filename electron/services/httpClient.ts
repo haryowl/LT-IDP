@@ -4,6 +4,7 @@ import { EventEmitter } from 'events';
 import type { DatabaseService } from './database';
 import type { Publisher, RealtimeData } from '../types';
 import { getTransmissionTelemetry } from './transmissionTelemetry';
+import { enrichBatchWithLiveSystem } from './publisherLiveSystemEnrich';
 import {
   MAX_PENDING_QUEUE_ITEMS,
   QUEUE_DRAIN_INTERVAL_MS,
@@ -347,9 +348,20 @@ export class HttpClientService extends EventEmitter {
     if (!this.mappingCache.has(publisherId)) {
       this.mappingCache.set(publisherId, new Map());
     }
-    this.mappingCache.get(publisherId)!.set(data.mappingId, data);
+    const cache = this.mappingCache.get(publisherId)!;
+    cache.set(data.mappingId, data);
 
-    const payload = this.formatPayload(publisher, data, publisherId);
+    const mappingsList = this.db.getParameterMappings();
+    const effectiveMappingIds =
+      publisher.mappingIds.length > 0 ? publisher.mappingIds : mappingsList.map((m) => m.id);
+    const combinedBatch = enrichBatchWithLiveSystem(
+      [...cache.values(), ...connection.buffer, data],
+      mappingsList,
+      effectiveMappingIds,
+      Date.now(),
+      { includeTimestamp: true, includeSparingResponse: true }
+    );
+    const payload = this.formatPayload(publisher, data, publisherId, combinedBatch);
     console.log(`   📝 [HTTP PUBLISHER] "${publisher.name}" formatted payload (mode: ${publisher.mode})`);
     
     // Log the actual JSON payload being sent
@@ -632,9 +644,15 @@ export class HttpClientService extends EventEmitter {
     void this.performScheduledPublish(publisherId);
   }
 
-  private formatPayload(publisher: Publisher, data: RealtimeData, publisherId?: string): any {
+  private formatPayload(
+    publisher: Publisher,
+    data: RealtimeData,
+    publisherId?: string,
+    batch?: RealtimeData[]
+  ): any {
     if (publisher.jsonFormat === 'custom' && publisher.customJsonTemplate) {
-      const context = this.buildTemplateContext(publisher, data, [data], publisherId);
+      const batchData = batch && batch.length > 0 ? batch : [data];
+      const context = this.buildTemplateContext(publisher, data, batchData, publisherId);
       try {
         return this.renderTemplate(publisher.customJsonTemplate, context);
       } catch (error) {
@@ -716,7 +734,7 @@ export class HttpClientService extends EventEmitter {
       }
       const { from, to, bucketTs } = window;
       const windowOnly = shouldUseWindowOnlyForScheduled(window, intervalMs);
-      const batch = collectScheduledPublishBatch(
+      let batch = collectScheduledPublishBatch(
         this.db,
         publisher,
         publisherId,
@@ -724,6 +742,10 @@ export class HttpClientService extends EventEmitter {
         effectiveMappingIds,
         { windowOnly }
       );
+      batch = enrichBatchWithLiveSystem(batch, mappingsList, effectiveMappingIds, bucketTs, {
+        includeTimestamp: !windowOnly,
+        includeSparingResponse: true,
+      });
 
       if (batch.length === 0) {
         console.log(
@@ -737,7 +759,7 @@ export class HttpClientService extends EventEmitter {
       const latestData = batch[batch.length - 1];
       let payload: any;
       if (publisher.jsonFormat === 'custom' && publisher.customJsonTemplate) {
-        const context = this.buildTemplateContext(publisher, latestData, batch);
+        const context = this.buildTemplateContext(publisher, latestData, batch, publisherId);
         try {
           payload = this.renderTemplate(publisher.customJsonTemplate, context);
         } catch (error) {
