@@ -108,6 +108,21 @@ export class TransmissionTelemetry {
   getHttpFail(): number {
     return this.httpFail;
   }
+
+  /** Test helper — clear in-memory counters/response snapshot. */
+  resetForTests(): void {
+    this.sparingSuccess = 0;
+    this.sparingFail = 0;
+    this.mqttSuccess = 0;
+    this.mqttFail = 0;
+    this.httpSuccess = 0;
+    this.httpFail = 0;
+    this.sparingResponseStatus = null;
+    this.sparingResponseDesc = null;
+    this.sparingResponseRaw = null;
+    this.sparingLastSendDurationMs = null;
+    this.sparingLastResponseAt = null;
+  }
 }
 
 let instance: TransmissionTelemetry | null = null;
