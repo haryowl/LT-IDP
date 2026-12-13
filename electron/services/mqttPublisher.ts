@@ -54,6 +54,25 @@ export class MqttPublisherService extends EventEmitter {
   }
   // Cache latest values for each mapping ID per publisher
   private mappingCache: Map<string, Map<string, RealtimeData>> = new Map();
+
+  /**
+   * Keep the latest mapped sample in the publisher template cache even when Store History
+   * is OFF (no `dataStored` / publish tick). Custom templates that iterate `batch` need this
+   * so `datetime` ticks still include live fields like `klhk`.
+   */
+  cacheRealtimeData(data: RealtimeData): void {
+    if (!data?.mappingId) return;
+    for (const [publisherId, connection] of this.connections.entries()) {
+      const publisher = connection.publisher;
+      if (publisher.mappingIds.length > 0 && !publisher.mappingIds.includes(data.mappingId)) {
+        continue;
+      }
+      if (!this.mappingCache.has(publisherId)) {
+        this.mappingCache.set(publisherId, new Map());
+      }
+      this.mappingCache.get(publisherId)!.set(data.mappingId, data);
+    }
+  }
   
   private buildTemplateContext(
     publisher: Publisher,

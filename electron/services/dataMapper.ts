@@ -9,6 +9,7 @@ import {
   getSystemTelemetryHistoryIntervalMs,
   isBulkySystemHistorySource,
 } from './systemHistoryPolicy';
+import { shouldNotifyPublisherForLiveOnlyValue } from './publisherLiveOnlyNotify';
 
 export class DataMapperService extends EventEmitter {
   private mappings: Map<string, ParameterMapping> = new Map();
@@ -18,6 +19,11 @@ export class DataMapperService extends EventEmitter {
   private lastStoredTimestamps: Map<string, number> = new Map();
   /** Last serialized value written to history (skip identical bulky/system telemetry rows). */
   private lastStoredValues: Map<string, string> = new Map();
+  /**
+   * Last value forwarded to publishers for Store History OFF mappings.
+   * Prevents 1s system ticks (e.g. unchanged SPARING response text) from flooding MQTT/HTTP.
+   */
+  private lastPublishedLiveValues: Map<string, string> = new Map();
   /**
    * For transform expressions: last raw `value` with `Number(value) > 0` seen for this mapping
    * (updated after each successful transform). Not available when expression is omitted unless still updated for next time.
@@ -116,6 +122,48 @@ export class DataMapperService extends EventEmitter {
     for (const id of this.lastPositiveSourceByMappingId.keys()) {
       if (!ids.has(id)) this.lastPositiveSourceByMappingId.delete(id);
     }
+    for (const id of this.lastPublishedLiveValues.keys()) {
+      if (!ids.has(id)) this.lastPublishedLiveValues.delete(id);
+    }
+  }
+
+  /**
+   * Emit mapped data to UI/callbacks, and notify publishers when appropriate.
+   *
+   * Publishers in main.ts listen only to `dataStored` (historically tied to history writes).
+   * SPARING response raw/desc mappings default Store History OFF to protect scada.db, so without
+   * this bridge those live values never reach MQTT/HTTP publishers — custom templates that
+   * `batch.map(item => ({ [item.mappingName]: item.value }))` then omit `klhk` and only send `datetime`.
+   */
+  private emitMappedAndMaybeStored(
+    mapping: ParameterMapping,
+    mappedData: RealtimeData,
+    stored: boolean
+  ): void {
+    this.emit('dataMapped', mappedData);
+    this.callbacks.forEach((callback) => callback(mappedData));
+
+    if (stored) {
+      this.emit('dataStored', mappedData);
+      return;
+    }
+
+    if (mapping.storeHistory) {
+      // History enabled but throttled/deduped this tick — publishers keep prior cadence.
+      return;
+    }
+
+    // Live-only mapping: notify publishers on first value and whenever it changes.
+    if (
+      !shouldNotifyPublisherForLiveOnlyValue(
+        this.lastPublishedLiveValues,
+        mapping.id,
+        mappedData.value
+      )
+    ) {
+      return;
+    }
+    this.emit('dataStored', mappedData);
   }
 
   async mapModbusData(data: any): Promise<void> {
@@ -172,11 +220,7 @@ export class DataMapperService extends EventEmitter {
           }
         }
 
-        this.emit('dataMapped', mappedData);
-        this.callbacks.forEach((callback) => callback(mappedData));
-        if (stored) {
-          this.emit('dataStored', mappedData);
-        }
+        this.emitMappedAndMaybeStored(mapping, mappedData, stored);
       }
     }
 
@@ -223,11 +267,7 @@ export class DataMapperService extends EventEmitter {
           }
         }
 
-        this.emit('dataMapped', mappedData);
-        this.callbacks.forEach((callback) => callback(mappedData));
-        if (stored) {
-          this.emit('dataStored', mappedData);
-        }
+        this.emitMappedAndMaybeStored(mapping, mappedData, stored);
       }
     }
   }
@@ -601,11 +641,7 @@ export class DataMapperService extends EventEmitter {
           }
         }
 
-        this.emit('dataMapped', mappedData);
-        this.callbacks.forEach((callback) => callback(mappedData));
-        if (stored) {
-          this.emit('dataStored', mappedData);
-        }
+        this.emitMappedAndMaybeStored(mapping, mappedData, stored);
       }
     }
   }

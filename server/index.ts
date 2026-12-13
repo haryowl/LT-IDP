@@ -1484,6 +1484,10 @@ server.on('upgrade', (req, socket, head) => {
     httpPubs.forEach((pub: any) => httpClientService.publish(pub.id, data).catch((e: any) => logger.error(e?.message)));
   });
   dataMapperService.on('dataMapped', (data: any) => {
+    // Keep Store History OFF mappings (e.g. klhk / SPARING response raw) in publisher
+    // template caches so custom `batch` payloads include them on datetime ticks.
+    mqttPublisherService.cacheRealtimeData(data);
+    httpClientService.cacheRealtimeData(data);
     thresholdPublishService.onMappedData(data);
     advancedRulesService.onRealtimeData(data);
     broadcast({ type: 'data:realtime', data });
